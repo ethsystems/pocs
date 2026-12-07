@@ -224,6 +224,10 @@ pub struct Header<'a> {
     pub map: MapRefs<'a>,
     pub chains: Vec<Chain<'a>>,
     pub assets: Vec<Asset<'a>>,
+    /// Names for the contracts the run calls, so a consumer need not show a bare
+    /// address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contracts: Vec<Contract<'a>>,
     pub personas: Vec<Persona<'a>>,
     pub observers: Vec<Observer<'a>>,
     pub fields: Vec<Field<'a>>,
@@ -272,6 +276,14 @@ pub struct Asset<'a> {
     pub decimals: u8,
     pub chain_id: u64,
     pub address: Hex<'a>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound(deserialize = "'de: 'a"))]
+pub struct Contract<'a> {
+    pub chain_id: u64,
+    pub address: Hex<'a>,
+    pub label: Str<'a>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -986,6 +998,20 @@ fn validate_header(h: &Header<'_>) -> Result<(), Error> {
             12,
             format!("asset `{}` is on an undeclared chain", asset.id),
         ));
+    }
+    if let Some(contract) = h.contracts.iter().find(|c| !chains.contains(&c.chain_id)) {
+        return Err(invalid(
+            12,
+            format!("contract `{}` is on an undeclared chain", contract.label),
+        ));
+    }
+    let named: BTreeSet<(u64, &[u8])> = h
+        .contracts
+        .iter()
+        .map(|c| (c.chain_id, &*c.address))
+        .collect();
+    if named.len() != h.contracts.len() {
+        return Err(invalid(12, "a contract address repeats on one chain"));
     }
     for layout in &h.note_layouts {
         let Codec::Fixed { len, fields } = &layout.codec else {

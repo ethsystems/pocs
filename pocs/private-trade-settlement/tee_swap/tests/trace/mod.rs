@@ -1677,6 +1677,7 @@ fn header(
             asset(Party::Alice, &harness.chain_a.private_utxo),
             asset(Party::Bob, &harness.chain_b.private_utxo),
         ],
+        contracts: Vec::new(),
         personas: vec![
             party(Party::Alice, "Party A: holds USD on chain A and swaps it for BOND"),
             party(Party::Bob, "Party B: holds BOND on chain B and swaps it for USD"),

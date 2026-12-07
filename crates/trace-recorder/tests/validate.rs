@@ -32,6 +32,7 @@ fn header() -> Value {
         "map": {"use_case": "private-payments", "approach": "shielding", "patterns": ["pattern-shielding"]},
         "chains": [{"chain_id": 1, "name": "local"}],
         "assets": [{"id": "usd", "symbol": "USD", "decimals": 6, "chain_id": 1, "address": "0x01"}],
+        "contracts": [{"chain_id": 1, "address": "0x0b", "label": "Pool"}],
         "personas": [
             {"id": "alice", "label": "Alice", "role": "sender",
              "keys": [{"id": "viewing", "secret": "0x02", "opens": "notes to Alice"}]},
@@ -259,6 +260,13 @@ fn rejects_each_broken_rule() {
         },
     );
     rejects(12, |h, _| h["assets"][0]["chain_id"] = json!(2));
+    rejects(12, |h, _| h["contracts"][0]["chain_id"] = json!(2));
+    rejects(12, |h, _| {
+        h["contracts"] = json!([
+            {"chain_id": 1, "address": "0x0b", "label": "Pool"},
+            {"chain_id": 1, "address": "0x0b", "label": "Vault"}
+        ])
+    });
     rejects(12, |h, _| {
         h["note_layouts"][0]["codec"]["fixed"]["len"] = json!(39)
     });

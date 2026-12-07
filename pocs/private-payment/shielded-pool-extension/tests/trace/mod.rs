@@ -1601,6 +1601,7 @@ fn header(scenario: Scenario, token: Address, accounts: &Accounts) -> Header<'st
             chain_id: CHAIN_ID,
             name: "Anvil (local)".into(),
         }],
+        contracts: Vec::new(),
         assets: vec![Asset {
             id: ASSET.into(),
             symbol: "USDC".into(),

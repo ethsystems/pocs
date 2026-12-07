@@ -1562,6 +1562,7 @@ impl Tracer {
                 chain_id: CHAIN_ID,
                 name: "Anvil (local)".into(),
             }],
+            contracts: Vec::new(),
             assets: vec![Asset {
                 id: ASSET.into(),
                 symbol: "MTK".into(),

@@ -403,6 +403,7 @@ impl AnvilHarness {
                     chain_id: self.chain_id,
                     name: "Anvil (local)".into(),
                 }],
+                contracts: Vec::new(),
                 assets: vec![Asset {
                     id: ASSET.into(),
                     symbol: "mUSDC".into(),

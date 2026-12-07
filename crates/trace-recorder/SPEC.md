@@ -67,7 +67,7 @@ The Producer and the Consumer MUST both reject a Trace that breaks any of these 
 9. Every Step's `wallets` cover exactly the declared Personas. Every balance names a declared asset and has a decimal `amount`.
 10. Every Note a balance lists is a recorded Note with an amount, addressed to the balance's Persona. Only a `confidential` balance lists Notes, and no Note appears twice among a Step's balances. A sealed Note's `fixed` layout has an integer field named `amount`; under a `json` layout the Consumer checks the `amount` member on opening. An opened Note has a decimal string `amount` in `plaintext`.
 11. Every hex value is lowercase, `0x`-prefixed and of even length.
-12. The Header has `schema` 2, unique ids within each list, unique `term` values in `terms`, within each Persona's keys and within each `fixed` layout's fields, no declared action that is already core, unique chain ids, assets on declared chains, and `fixed` layout fields that end within `len`.
+12. The Header has `schema` 2, unique ids within each list, unique `term` values in `terms`, within each Persona's keys and within each `fixed` layout's fields, no declared action that is already core, unique chain ids, assets and contracts on declared chains, no contract address declared twice on one chain, and `fixed` layout fields that end within `len`.
 13. Every proof whose `circuit` the Header declares in `circuits` has one public input per declared name.
 14. Every Setup Step precedes every Flow Step. Either every Step has `plain` or none does. A `plain` has a non-blank `title` and `body`, and every `sees` key names a declared Observer and maps to a non-blank sentence.
 
@@ -107,6 +107,7 @@ Header:
     map            Map
     chains         [Chain]
     assets         [Asset]
+    contracts?     [Contract]
     personas       [Persona]
     observers      [Observer]   # matrix columns
     fields         [Field]      # matrix rows
@@ -119,6 +120,7 @@ Header:
 Map:       use_case, approach: string; patterns: [string]   # ethsystems/map slugs [map]
 Chain:     chain_id: integer; name: string
 Asset:     id, symbol: string; decimals: integer; chain_id: integer; address: hex
+Contract:  chain_id: integer; address: hex; label: string
 Persona:   id, label, role: string; address?: hex; owner_pubkey?: hex; keys?: [Key]
 Key:       id: string; secret: hex; opens: string
 Observer:  id, label: string; role: "public" | "counterparty" | "regulator" | "operator" | "issuer" | "other"
@@ -127,6 +129,8 @@ Circuit:   id: string; public_inputs: [string]   # the names, in order
 ```
 
 A Trace is meant to be read without its PoC, so `simplifications` lists in words what the run does differently from the PoC's specification, for example a role that one account plays for several parties, a smaller committee, a local chain or a near-empty pool. `mock_proofs` is true when no proof in the Trace would pass a real verifier. A Consumer SHOULD show both before the first Step. `circuits` names each circuit's public inputs, so that a Consumer can label them.
+
+`contracts` names the contracts the run calls, such as "Shielded pool" or "Attestation registry". A Consumer SHOULD show a declared contract by its `label`, and MAY fall back to its address for a contract the Header does not declare.
 
 `owner_pubkey` is the Persona's in-protocol identifier; the Consumer names the Persona wherever a decrypted field equals it. A Key is a secret that opens Notes, and `opens` says which in words. Key ids are scoped to their Persona. Side-by-side views align Observers across PoCs by `role`. A Trace SHOULD use the Field ids `sender`, `recipient`, `amount`, `asset`, `linkage` and `policy_state` where they apply.
 

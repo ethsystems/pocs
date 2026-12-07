@@ -24,6 +24,9 @@ Use `[repo]` for repository-wide changes (CI, templates, docs).
 
 ## Unreleased
 
+### [trace-recorder]
+- **Added**: an optional `contracts` list in the trace header, so a trace can name each contract it calls by chain and address. Consumers show the label instead of a bare address. Header literals in the PoCs that record traces declare it empty for now.
+
 ### [private-broadcasting]
 - **Added**: `README.md` and `REQUIREMENTS.md` for private transaction broadcasting. The first PoC is an encrypted mempool on a permissioned chain, with a private relay and a plaintext mempool as baselines; its scope is in `encrypted-mempool/SPEC.md`, whose protocol sections are still to come.
 

@@ -1959,6 +1959,7 @@ fn header(scenario: &Scenario, accounts: &[(&'static str, Address)]) -> Header<'
             chain_id: CHAIN_ID,
             name: "Anvil (local)".into(),
         }],
+        contracts: Vec::new(),
         assets: vec![Asset {
             id: ETH.into(),
             symbol: "ETH".into(),
