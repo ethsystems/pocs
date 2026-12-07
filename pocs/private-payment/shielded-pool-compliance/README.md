@@ -216,7 +216,7 @@ Everything here inherits the parent's primitive choices and adds no new curve.
 | Proving system | UltraHonk over BN254 via Noir and Barretenberg, zero-knowledge flavor selected explicitly | Knowledge soundness, plus a correct verifying key bound to the deployed verifier. The default flavor is a SNARK whose commitments are functions of the witness, so the ZK flavor is required for every confidentiality claim |
 | Commitment tree | LeanIMT, inherited | Collision resistance of the node hash |
 | Attestation tree | LeanIMT, inherited | The same, plus an honest Compliance Authority for issuance |
-| Note encryption | ECDH, HKDF, and an AEAD, inherited | Classical hardness only. No post-quantum path |
+| Note encryption | ECDH, HKDF, and an AEAD, inherited | Elliptic-curve hardness only. A classical attack on the curve or a quantum computer exposes every past note. No hybrid or post-quantum path yet. |
 | Audit channel | Silent Threshold Encryption retargeted to BN254 | Security in the Generic Group Model, plus a KZG powers-of-tau reference string. The committee is fixed between setups, and the per-ciphertext threshold is chosen by the encryptor. Research code, non-production |
 
 The compliance state is a hash commitment, so the accumulator is not a harvest-now-decrypt-later target. The audit channel and the note channel are.

@@ -39,7 +39,7 @@ The shielded-notes PoC inherits the base pool's primitives unless stated; [shiel
 | Algebraic hash | Poseidon over BN254, inherited | Collision and preimage resistance |
 | Proving system | UltraHonk over BN254 (Noir, Barretenberg), zero-knowledge flavor | Knowledge soundness, and a correct verifying key in the deployed verifier. Universal KZG reference string, no circuit-specific setup. The non-ZK flavor commits to the witness, so the ZK flavor is required (REQUIREMENTS 4.9) |
 | Commitment and attestation trees | LeanIMT, inherited | Collision resistance of the node hash, and an honest attester (the transfer agent) |
-| Recipient delivery | ECDH, HKDF and an AEAD, inherited | Classical hardness only; no post-quantum path |
+| Recipient delivery | ECDH, HKDF and an AEAD, inherited | Elliptic-curve hardness only. A classical attack on the curve or a quantum computer exposes every past note. No hybrid or post-quantum path yet. |
 | Spend authorization | ECDSA over secp256k1, signing a transaction plan (REQUIREMENTS 5.4) | Unforgeability. Verified in-circuit, it needs non-native field arithmetic |
 | Register feed | ECDH over Grumpkin to the transfer agent's register key, with a Poseidon keystream, bound in-circuit (REQUIREMENTS 4.10) | Discrete logarithm on Grumpkin; Poseidon as a PRF. A threshold-held register key is a future extension (REQUIREMENTS 5.5) |
 
@@ -66,7 +66,7 @@ Not protected against:
 - **An incomplete register feed** in configurations that don't bind the ciphertext in-circuit (REQUIREMENTS 4.10). Shielded notes binds it.
 - **Key compromise.** A stolen spend key loses the position; leaked nullifier or viewing keys lose privacy, not shares.
 - **Network-layer metadata** (IP, timing) and indexer queries.
-- **Future quantum adversaries** against note and register ciphertexts.
+- **A break of the curve, classical or quantum,** against note and register ciphertexts.
 
 ## Known Limitations
 
