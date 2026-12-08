@@ -20,7 +20,7 @@ pub struct Anchor {
     pub hash: Hash,
 }
 
-/// A leg's public outputs, 4486 bytes.
+/// A leg's public outputs, 5077 bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegData {
     pub match_id: Hash,
@@ -264,7 +264,7 @@ mod tests {
             note_ct: [[7; NOTE_CT]; 4],
         };
         let b = l.encode();
-        assert_eq!(b.len(), 4486);
+        assert_eq!(b.len(), 5077);
         assert_eq!(l.journal(None), b, "a normal leg's journal is its leg data");
         let half = l.journal(Some(&[8; ZONE_ID]));
         assert_eq!(half.len(), HALF);

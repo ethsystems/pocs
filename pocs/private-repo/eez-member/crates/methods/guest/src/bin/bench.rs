@@ -6,10 +6,8 @@ use k256::{
 use risc0_zkvm::guest::env;
 use zone_core::{
     ZoneHasher,
-    crypto::{
-        aead,
-        sig,
-    },
+    crypto::sig,
+    model::ciphertext,
     tree::{
         lean,
         sparse,
@@ -61,13 +59,9 @@ fn main() {
     let secret: [u8; 32] = field(128..160).try_into().expect("32-byte scalar");
     let e = Scalar::from_repr(secret.into()).expect("the host sends a scalar below n");
     let p: [u8; 33] = field(160..193).try_into().expect("33-byte point");
-    let epk =
-        zone_core::crypto::daykey::compress(&(k256::ProjectivePoint::GENERATOR * e));
-    lap("e*G", &mut out);
-    aead::wrap(&zh, &e, &epk, &p, 0, &[9; 32]).expect("the host sends a curve point");
-    lap("wrap (decompress, ECDH, HKDF, seal 32)", &mut out);
-    aead::seal(&[4; 32], &[0u8; 2528], &[0u8; 33]);
-    lap("seal 2528 bytes", &mut out);
+    ciphertext::leg_ct(&zh, &e, &[9; 32], &p, &[0u8; 2528], &[4; 32], 0)
+        .expect("the host sends a curve point");
+    lap("leg ciphertext (sealring v2, one slot, 2528 bytes)", &mut out);
     env::commit(
         &out.iter()
             .map(|(n, c)| (n.to_string(), *c))

@@ -1105,6 +1105,8 @@ impl Tracer {
                 key: VIEWING.into(),
                 aad: Vec::new().into(),
                 ciphertext: owned(envelope),
+                slot: None,
+                context: None,
             }),
             opened: None,
         })

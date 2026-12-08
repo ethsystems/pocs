@@ -135,16 +135,16 @@ These are measured on a 13-core arm64 Linux VM on Apple Silicon with RISC Zero's
 
 | Statement | User cycles | Segments | Estimated proving time |
 | --- | --- | --- | --- |
-| Swap leg | 2.56M | 3 | ~3 min |
+| Swap leg | 2.58M | 3 | ~3 min |
 | Swap rule | 0.015M | 1 | ~5 s |
-| Issue leg | 1.70M | 2 | ~2 min |
-| Shield or unshield leg | 1.83M | 2 | ~2 min |
+| Issue leg | 1.72–1.74M | 2 | ~2 min |
+| Shield or unshield leg | 1.84M | 2 | ~2 min |
 | Draw leg | 3.2–3.3M | 4 | ~4 min |
-| Repay leg | 3.41M | 4 | ~4 min |
+| Repay leg | 3.42M | 4 | ~4 min |
 | Padding leg | 0.14M | 1 | ~15 s |
-| Batch with one match | 1.07M | 2 | ~1.5 min + wrap |
-| Cross-zone swap leg | 2.55–2.57M | 3 | ~3 min |
-| Joint batch with one cross-zone half | 0.91M | 2 | ~1.5 min + wrap |
+| Batch with one match | 1.09–1.11M | 2 | ~1.5 min + wrap |
+| Cross-zone swap leg | 2.59–2.61M | 3 | ~3 min |
+| Joint batch with one cross-zone half | 0.93M | 2 | ~1.5 min + wrap |
 | Batch of inbox entries only | 0.12M | 1 | ~15 s + wrap |
 
 The proving times are estimates from the segment rate. The cycle counts come from a dev-mode run. A swap settles about 5 minutes after both members start proving: a ~3 min leg, then a ~1.5 min batch. Cycle counts do not depend on the machine.
@@ -153,8 +153,7 @@ Where the cycles go, from `primitive_costs`:
 
 - A sparse Merkle path costs about 95k cycles. A swap leg opens about 11 of them, mostly owners and rules.
 - A Schnorr verify costs about 267k.
-- Each ciphertext key wrap (ECDH, HKDF, seal) costs about 107k.
-- The ChaCha20-Poly1305 seal of a leg ciphertext costs about 160k.
+- A leg ciphertext (sealring suite v2, one slot, 2528 bytes) costs about 360k, `e·G` included.
 
 The zone hasher calls RISC Zero's SHA-256 ecall directly, with midstates and empty-subtree roots fixed at compile time. A path through empty subtrees skips the hashes below its first sibling.
 

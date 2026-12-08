@@ -966,6 +966,8 @@ impl Tracer {
                         key: VIEWING.into(),
                         aad: Hex::from(Vec::new()),
                         ciphertext: owned(envelope.as_bytes()),
+                        slot: None,
+                        context: None,
                     }),
                     opened: None,
                 })

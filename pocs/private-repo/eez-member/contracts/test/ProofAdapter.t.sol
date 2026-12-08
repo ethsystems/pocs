@@ -27,7 +27,7 @@ contract ProofAdapterTest is Test {
     function setUp() public {
         verifier = new RiscZeroMockVerifier(SELECTOR);
         adapter = new ProofAdapter(verifier, BATCH_KEY, LEG_KEY, [A1, A2, A3]);
-        legData = new bytes(4486);
+        legData = new bytes(5077);
         legData[0] = 0x01;
     }
 
@@ -103,7 +103,7 @@ contract ProofAdapterTest is Test {
     }
 
     function test_verifyLeg_revertsForSealOverOtherLegData() public {
-        bytes memory other = new bytes(4486);
+        bytes memory other = new bytes(5077);
         other[0] = 0x02;
         bytes memory seal = _seal(LEG_KEY, sha256(other));
         vm.expectRevert(VerificationFailed.selector);

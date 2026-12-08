@@ -25,6 +25,7 @@ Use `[repo]` for repository-wide changes (CI, templates, docs).
 ## Unreleased
 
 ### [trace-recorder]
+- **Added**: optional `slot` and `context` on a sealed note, for sealring 0.4 suite v2 envelopes with several readers. Existing traces are unchanged.
 - **Added**: an optional `contracts` list in the trace header, so a trace can name each contract it calls by chain and address. Consumers show the label instead of a bare address. Header literals in the PoCs that record traces declare it empty for now.
 
 ### [private-broadcasting]
@@ -50,6 +51,8 @@ Use `[repo]` for repository-wide changes (CI, templates, docs).
 
   The demo runs natively with mock seals, in dev mode with each guest's journal checked against the native output, or with real proofs and Groth16 batch seals verified on chain.
 - **Added**: `eez-member` demo traces of three storylines: a trading day across two zones, a loan default with a collateral claim, and a stress run with forced inclusion, a halt and an adapter switch. The traces also show refused actions: a swap without its rule proof, a draw over the credit limit and an early claim. Every run of `tests/traces.rs` checks its trace.
+- **Changed**: `eez-member` seals note and leg ciphertexts with sealring 0.4 suite v2 through its own k256 0.13 adapter, which the guest accelerates. The ciphertexts and the leg data grow; SPEC 4.9 and the README's cycle counts are updated.
+- **Added**: the three `eez-member` traces in `traces/`, with real Groth16 proofs and sealed notes, and `tests/committed_traces.rs`, which checks them.
 
 ### [private-payment]
 - **Added**: shielded-pool-compliance trace `compliance_upgrade_refuses_old_transfer`: governance swaps in a policy that hard-blocks single payments over the threshold, and a payment the old policy let through is refused afterwards. The test builds the v2 circuits and verifiers from `circuits/upgrade/policy.nr` at run time.

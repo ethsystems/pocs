@@ -33,7 +33,7 @@ contract PolicyContract is IRollupContract {
 
     /// @notice The fixed nonzero constant reported as the proof adapter's vkey (SPEC 4.14).
     bytes32 public constant VKEY = bytes32(uint256(1));
-    uint256 internal constant LEG_DATA = 4486;
+    uint256 internal constant LEG_DATA = 5077;
 
     EEZ public immutable eez;
     bytes32 public immutable genesisRoot;

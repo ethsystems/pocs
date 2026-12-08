@@ -60,7 +60,7 @@ The Producer and the Consumer MUST both reject a Trace that breaks any of these 
 2. Every `actor`, `roles` value and message `from` and `to` names a declared Persona. Every `roles` key names a declared Observer. Every `action` is a core action (Section 5.4) or is declared in `actions`.
 3. Artifact ids are unique across the Trace.
 4. Every transaction names a declared chain.
-5. Every Note's `recipient` is a declared Persona, and every Note has exactly one of `sealed` and `opened`. A sealed Note names a declared domain and layout, and a key its `recipient` holds. An opened Note's `plaintext` is a JSON object and its `decrypted_by` is a declared Persona.
+5. Every Note's `recipient` is a declared Persona, and every Note has exactly one of `sealed` and `opened`. A sealed Note names a declared domain and layout, and a key its `recipient` holds, and has both `slot` and `context` or neither. An opened Note's `plaintext` is a JSON object and its `decrypted_by` is a declared Persona.
 6. Every Step's `observations` cover exactly the declared Observers, and each Observer covers exactly the declared Fields.
 7. A Cell has a non-empty `evidence` list exactly when its level is not `n/a`.
 8. Every `evidence` and `carried_by` value names an Artifact recorded in the same Step or an earlier one, and `carried_by` names a transaction or a message. A proof's `verified_by` names a `confirmed` transaction in any Step, and that transaction's `input` contains the proof's `bytes`.
@@ -78,7 +78,7 @@ Unknown members are errors in every object this document defines. A value typed 
 To open a sealed Note, the Consumer:
 
 1. Looks up the domain named by `sealed.domain`, and the key named by `sealed.key` among the keys of the Note's `recipient`.
-2. Calls sealring 0.3 `open` [sealring] with that key, the domain's `kem` and `tag`, `sealed.aad` and `sealed.ciphertext`.
+2. Calls sealring [sealring] with that key, the domain's `kem` and `tag`, `sealed.aad` and `sealed.ciphertext`: `open` (suite v1) when the Note has no `slot`, and otherwise `open_slot` (suite v2) with `sealed.slot` and `sealed.context` as well.
 3. MUST treat a failure to open, a `fixed` plaintext whose length is not `len`, or a `json` plaintext that is not a JSON object, as an invalid Trace.
 4. Reads the fields from the plaintext as its layout's codec defines (Section 5.6).
 
@@ -175,13 +175,15 @@ Outcome:  {status: "confirmed", hash: hex, block_number, gas_used: integer}
         | {status: "reverted", hash: hex, block_number, gas_used: integer, revert: string}
 proof:    system, circuit: string; public_inputs: [hex]; bytes: hex; precomputed: bool; verified_by?: tx id
 note:     label: string; recipient: Persona id; carried_by: tx or message id; element: integer; and exactly one of
-            sealed:  {domain, layout, key: string; aad, ciphertext: hex}   # key: a recipient key id
+            sealed:  {domain, layout, key: string; aad, ciphertext: hex; slot?: integer; context?: hex}   # key: a recipient key id
             opened:  {plaintext: object; decrypted_by: Persona id}
 message:  channel: string; from, to: Persona id; body: any
 state:    label: string; data: any
 ```
 
 `input` is the transaction's calldata. A transaction that a proof's `verified_by` names MUST carry it. A `reverted` transaction published its calldata although its effects were undone. `verified_by` MAY name a transaction in a later Step, so that a `prove` Step can precede its `submit` Step. `element` is the Note's position within what carried it. A Producer uses `opened` only for a Note that no key in the Header opens, such as one held by a threshold key service; the plaintext is then the Producer's claim. `precomputed` is true for a proof the run did not generate.
+
+A sealring envelope's first byte is its suite. A suite v1 envelope has one reader. A suite v2 envelope has several, each in its own slot, and binds a run-time `context`, such as a zone's id. Neither is in the envelope, so a suite v2 Note gives the recipient's `slot` and that `context`.
 
 ### 5.6 Note Domains and Layouts
 
@@ -223,7 +225,7 @@ A Consumer SHOULD present a Trace with Plain Copy first. Before the first Step, 
 
 ### 6.2 Properties
 
-- **Note integrity.** A sealed Note that opens under its key was encrypted to that key with that `aad`, and its ciphertext has not changed since, under the security of the sealring key encapsulation mechanism and authenticated encryption. Opening does not identify who encrypted it.
+- **Note integrity.** A sealed Note that opens under its key was encrypted to that key with that `aad`, and a suite v2 Note in that slot with that `context`, and its ciphertext has not changed since, under the security of the sealring key encapsulation mechanism and authenticated encryption. Opening does not identify who encrypted it.
 - **Balance consistency.** A confidential balance that lists Notes and passes Section 4.3 equals the sum of Notes the Trace actually carries.
 
 Neither property holds for an opened Note, which the Consumer takes on trust.
@@ -249,7 +251,7 @@ Neither property holds for an opened Note, which the Consumer takes on trust.
 - **[RFC8174]** Leiba, B., "Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words", BCP 14, RFC 8174, May 2017, <https://www.rfc-editor.org/info/rfc8174>.
 - **[RFC8259]** Bray, T., Ed., "The JavaScript Object Notation (JSON) Data Interchange Format", STD 90, RFC 8259, December 2017, <https://www.rfc-editor.org/info/rfc8259>.
 - **[JSONL]** "JSON Lines", <https://jsonlines.org>.
-- **[sealring]** sealring, version 0.3, <https://crates.io/crates/sealring>.
+- **[sealring]** sealring, version 0.4, <https://crates.io/crates/sealring>. Its suite v1 is the wire format of version 0.3.
 
 ### 7.2 Informative References
 

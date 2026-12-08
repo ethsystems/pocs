@@ -20,6 +20,7 @@ use zone_core::{
     ZoneHasher,
     crypto::sig,
     model::{
+        ciphertext,
         config::LegConfig,
         leg::Terms,
         note::{
@@ -68,12 +69,19 @@ fn fresh_point(rng: &mut StdRng) -> [u8; 33] {
     zone_core::crypto::daykey::compress(&(k256::ProjectivePoint::GENERATOR * e))
 }
 
-/// An unused note ciphertext: a fresh point followed by random bytes (4.9).
+/// An unused ciphertext with `slots` reader slots: the sealring header, a fresh point, then
+/// random bytes (4.9).
+fn unused_ct<const L: usize>(rng: &mut StdRng, slots: u8) -> [u8; L] {
+    let mut b = [0u8; L];
+    b[..3].copy_from_slice(&ciphertext::header(slots));
+    b[3..36].copy_from_slice(&fresh_point(rng));
+    rng.fill(&mut b[36..]);
+    b
+}
+
+/// An unused note ciphertext.
 pub fn unused_slot(rng: &mut StdRng) -> CreatedSlot {
-    let mut b = [0u8; NOTE_CT];
-    b[..33].copy_from_slice(&fresh_point(rng));
-    rng.fill(&mut b[33..]);
-    CreatedSlot::Unused(b)
+    CreatedSlot::Unused(unused_ct::<NOTE_CT>(rng, 3))
 }
 
 /// A created note for `to`, with fresh encryption randomness.
@@ -116,9 +124,7 @@ pub fn blank(
     anchor_number: u64,
     anchor: HistoryLeaf,
 ) -> LegWitness {
-    let mut padding_ct = [0u8; LEG_CT];
-    padding_ct[..33].copy_from_slice(&fresh_point(rng));
-    rng.fill(&mut padding_ct[33..]);
+    let padding_ct = unused_ct::<LEG_CT>(rng, 1);
     LegWitness {
         salt,
         terms: terms.encode(),

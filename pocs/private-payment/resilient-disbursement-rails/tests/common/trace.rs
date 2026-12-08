@@ -743,6 +743,8 @@ impl Session {
                     key: VOUCHER_KEY.into(),
                     aad: owned(&envelope.relay_id),
                     ciphertext: owned(&envelope.envelope),
+                    slot: None,
+                    context: None,
                 }),
                 opened: None,
             }),

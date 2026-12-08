@@ -41,7 +41,6 @@ use zone_core::{
         ciphertext,
         leg::{
             DrawBody,
-            LegData,
             Terms,
             VKEY_CREDIT,
             VKEY_TRANSFER,
@@ -61,10 +60,7 @@ use zone_core::{
             Tag,
             ZoneId,
         },
-        sizes::{
-            LEG_PLAINTEXT,
-            SLOTS,
-        },
+        sizes::SLOTS,
     },
     statement::{
         batch::hints::SPENT,
@@ -173,6 +169,11 @@ impl Member {
         })
     }
 
+    /// This member's day secret `dsk(d)`, which opens what is sealed to its `dpk(d)`.
+    pub fn dsk(&self, env: &Env, day: u32) -> Scalar {
+        daykey::dsk(&env.zh(), &self.seeds, day)
+    }
+
     pub fn d_root(&self, env: &Env) -> Hash {
         daykey::root(&env.zh(), env.first_day(), &self.dpks.accepted[&self.ak])
     }
@@ -274,12 +275,6 @@ impl Member {
                 continue;
             };
             let day = (anchor.batch_time / 86_400) as u32;
-            let Some(&dpk) = day
-                .checked_sub(env.first_day())
-                .and_then(|i| self.dpks.accepted.get(&self.ak)?.get(i as usize))
-            else {
-                continue;
-            };
             let dsk = daykey::dsk(&zh, &self.seeds, day);
             for j in 0..4 {
                 let cm = leg.commitments[j];
@@ -287,7 +282,7 @@ impl Member {
                     continue;
                 };
                 let Some(n) =
-                    ciphertext::open_note_ct(&zh, &dsk, &dpk, 1, &leg.note_ct[j], &cm)
+                    ciphertext::open_note_ct(&zh, &dsk, 1, &leg.note_ct[j], &cm)
                 else {
                     continue;
                 };
@@ -630,20 +625,10 @@ impl Member {
             .find_map(|leg| {
                 let anchor = state.ledger.history.get(leg.anchor.number as usize)?;
                 let day = (anchor.batch_time / 86_400) as u32;
-                let dpk = *day
-                    .checked_sub(env.first_day())
-                    .and_then(|i| self.dpks.accepted.get(&self.ak)?.get(i as usize))?;
                 let dsk = daykey::dsk(&zh, &self.seeds, day);
                 (0..4).find_map(|j| {
                     let cm = leg.commitments[j];
-                    let n = ciphertext::open_note_ct(
-                        &zh,
-                        &dsk,
-                        &dpk,
-                        2,
-                        &leg.note_ct[j],
-                        &cm,
-                    )?;
+                    let n = ciphertext::open_note_ct(&zh, &dsk, 2, &leg.note_ct[j], &cm)?;
                     let ok = n.owner == joint
                         && n.data == id
                         && n.asset == b.collateral
@@ -726,29 +711,5 @@ impl Member {
             ));
         }
         self.with_padding(env, draft, salt, &terms, anchor)
-    }
-
-    /// Opens this member's leg ciphertext of `leg` (the subject reads it). `partner` is the
-    /// partner zone a cross-zone leg's journal names, and `None` otherwise.
-    pub fn read_leg(
-        &self,
-        env: &Env,
-        dsk: &Scalar,
-        day: u32,
-        leg: &LegData,
-        partner: Option<&ZoneId>,
-    ) -> Option<[u8; LEG_PLAINTEXT]> {
-        let dpk = day
-            .checked_sub(env.first_day())
-            .and_then(|i| self.dpks.accepted.get(&self.ak)?.get(i as usize))?;
-        ciphertext::open_leg_ct(
-            &env.zh(),
-            dsk,
-            dpk,
-            &leg.leg_ct,
-            &leg.match_id,
-            leg.index,
-            partner,
-        )
     }
 }

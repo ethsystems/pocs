@@ -94,7 +94,7 @@ contract PolicyContractTest is Test {
     uint64 constant TIMELOCK = 172800;
     uint256 constant FEE = 0.01 ether;
 
-    uint256 constant LEG_DATA = 4486;
+    uint256 constant LEG_DATA = 5077;
     uint64 constant START = 1_700_000_000;
     bytes32 constant GENESIS = bytes32(uint256(0xabc));
     bytes32 constant NEXT = bytes32(uint256(0xdef));

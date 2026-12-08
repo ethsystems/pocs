@@ -117,6 +117,11 @@ fn rejects(rule: u8, edit: impl FnOnce(&mut Value, &mut Value)) {
 fn accepts_every_artifact_kind_and_codec() {
     check(|_, _| ()).unwrap();
     check(|_, s| s["artifacts"][2]["sealed"]["layout"] = json!("memo")).unwrap();
+    check(|_, s| {
+        s["artifacts"][2]["sealed"]["slot"] = json!(1);
+        s["artifacts"][2]["sealed"]["context"] = json!("0x01");
+    })
+    .unwrap();
     check(|h, _| {
         h["note_layouts"][0]["codec"]["fixed"]["fields"][0]["type"] = json!("u256")
     })
@@ -193,6 +198,10 @@ fn rejects_each_broken_rule() {
     });
     rejects(5, |_, s| {
         s["artifacts"][2].as_object_mut().unwrap().remove("sealed");
+    });
+    rejects(5, |_, s| s["artifacts"][2]["sealed"]["slot"] = json!(1));
+    rejects(5, |_, s| {
+        s["artifacts"][2]["sealed"]["context"] = json!("0x01")
     });
 
     rejects(6, |_, s| s["observations"] = json!({}));

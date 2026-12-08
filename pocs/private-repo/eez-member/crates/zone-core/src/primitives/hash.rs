@@ -48,7 +48,6 @@ tags! {
     Points = "zone/points",
     Member = "zone/member",
     Listing = "zone/listing",
-    Wrap = "zone/wrap",
     Asset = "zone/asset",
     Update = "zone/update",
     Inbox = "zone/inbox",
@@ -514,7 +513,7 @@ mod tests {
         for (i, t) in Tag::ALL.iter().enumerate() {
             assert_eq!(*t as usize, i);
         }
-        assert_eq!(Tag::ALL.len(), 25, "SPEC 4.3 lists 25 labels");
+        assert_eq!(Tag::ALL.len(), 24, "SPEC 4.3 lists 24 labels");
     }
 
     #[test]

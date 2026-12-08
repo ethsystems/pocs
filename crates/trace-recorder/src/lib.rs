@@ -653,6 +653,12 @@ pub struct Sealed<'a> {
     pub key: Str<'a>,
     pub aad: Hex<'a>,
     pub ciphertext: Hex<'a>,
+    /// A sealring suite v2 envelope, which several readers open: the recipient's slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    /// A sealring suite v2 envelope: the context it was sealed under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Hex<'a>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -767,6 +773,11 @@ impl<'a> Recorder<'a> {
 
     pub fn header(&self) -> &Header<'a> {
         &self.trace.header
+    }
+
+    /// For a key or other declaration the run learns only as it goes, such as a day key.
+    pub fn header_mut(&mut self) -> &mut Header<'a> {
+        &mut self.trace.header
     }
 
     pub fn steps(&self) -> &[Step<'a>] {
@@ -1164,6 +1175,15 @@ fn validate_note(
                 5,
                 format!(
                     "note {} names an undeclared domain or layout, or a key its recipient lacks",
+                    note.id
+                ),
+            ))
+        }
+        (Some(sealed), None) if sealed.slot.is_some() != sealed.context.is_some() => {
+            Err(invalid(
+                5,
+                format!(
+                    "note {} has one of slot and context without the other",
                     note.id
                 ),
             ))

@@ -835,7 +835,6 @@ impl Scenario {
             .day_keys_of(env, 1, day, &shares)?
             .get(&ak)
             .ok_or(Error::NotEnrolled)?;
-        let dpk = regulator.dpk(env, &ak, day)?;
         let zh = env.zh();
         let legs_read = regulator
             .follower
@@ -847,7 +846,6 @@ impl Scenario {
                 ciphertext::open_leg_ct(
                     &zh,
                     &dsk,
-                    &dpk,
                     &leg.leg_ct,
                     &leg.match_id,
                     leg.index,

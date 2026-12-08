@@ -260,7 +260,6 @@ impl Agent {
 
     /// Opens a note ciphertext as the asset's agent (wrap 0).
     pub fn read_note(&self, env: &Env, ct: &[u8; NOTE_CT], cm: &Hash) -> Option<Note> {
-        let agent_enc = self.asset_keys().agent_enc;
-        ciphertext::open_note_ct(&env.zh(), &self.enc, &agent_enc, 0, ct, cm)
+        ciphertext::open_note_ct(&env.zh(), &self.enc, 0, ct, cm)
     }
 }

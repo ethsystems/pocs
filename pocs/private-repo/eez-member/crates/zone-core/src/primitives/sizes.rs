@@ -18,12 +18,18 @@ pub const POINT: usize = 33;
 pub const SIG: usize = 64;
 pub const AEAD_TAG: usize = 16;
 
-/// 4.9: a wrap is `ChaCha20-Poly1305(k_w, K)` of a 32-byte key.
-pub const WRAP: usize = HASH + AEAD_TAG;
-/// 4.9: `epk ‖ w_0 ‖ w_1 ‖ w_2 ‖ ct`.
-pub const NOTE_CT: usize = POINT + 3 * WRAP + NOTE + AEAD_TAG;
-/// 4.9: `epk ‖ w_0 ‖ ct`.
-pub const LEG_CT: usize = POINT + WRAP + LEG_PLAINTEXT + AEAD_TAG;
+/// 4.9: a sealring v2 envelope opens with `0x02 ‖ kem_id ‖ N`.
+pub const SEAL_HEADER: usize = 3;
+/// 4.9: a reader slot is `commit_i ‖ ChaCha20-Poly1305(k_i, K)`.
+pub const WRAP: usize = sealring::SLOT_LEN;
+/// 4.9: the commitment to the payload key.
+pub const PAYLOAD_COMMIT: usize = HASH;
+/// 4.9: header, `epk`, three slots, payload commit, `ct`.
+pub const NOTE_CT: usize =
+    SEAL_HEADER + POINT + 3 * WRAP + PAYLOAD_COMMIT + NOTE + AEAD_TAG;
+/// 4.9: header, `epk`, one slot, payload commit, `ct`.
+pub const LEG_CT: usize =
+    SEAL_HEADER + POINT + WRAP + PAYLOAD_COMMIT + LEG_PLAINTEXT + AEAD_TAG;
 /// 4.10: anchor is `u64(number) ‖ hash`.
 pub const ANCHOR: usize = 8 + HASH;
 /// 4.10: the leg data, which is a leg's public outputs.
@@ -74,14 +80,15 @@ mod tests {
     #[test]
     fn sizes_match_the_spec() {
         assert_eq!(NOTE, 176, "4.7");
-        assert_eq!(NOTE_CT, 369, "4.9");
+        assert_eq!(WRAP, 80, "4.9");
+        assert_eq!(NOTE_CT, 500, "4.9");
         assert_eq!(PLACE, 240, "4.9");
         assert_eq!(LEG_PLAINTEXT, 2528, "4.9");
         assert_eq!(LEG_PLAINTEXT + AEAD_TAG, 2544, "4.9 ct");
-        assert_eq!(LEG_CT, 2625, "4.9");
+        assert_eq!(LEG_CT, 2692, "4.9");
         assert_eq!(RULE_INPUT, 2601, "4.8");
-        assert_eq!(MATCH_ENTRY, 8972, "4.13");
-        assert_eq!((HALF, DEAL), (4514, 88));
+        assert_eq!(MATCH_ENTRY, 10154, "4.13");
+        assert_eq!((HALF, DEAL), (5105, 88));
         assert_eq!(DEPOSIT, 68, "4.13");
         assert_eq!(UPDATE, [286, 138, 138, 299], "4.13");
         assert_eq!(CUSTOM_DATA, 88, "4.14");

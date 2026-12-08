@@ -13,8 +13,11 @@ license = "MIT OR Apache-2.0"
 sha2 = { version = "0.10.9", default-features = false }
 k256 = { version = "0.13.4", default-features = false, features = ["arithmetic", "schnorr", "ecdh"] }
 hmac = { version = "0.12", default-features = false }
-hkdf = { version = "0.12", default-features = false }
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+# Without its `k256` feature: that adapter is on k256 0.14, which the guest does not
+# accelerate, so zone-core brings its own on k256 0.13.
+sealring = { git = "https://github.com/ethsystems/works", rev = "722615c05b1ff1f6e1cd887b05344a226185e207", default-features = false }
+rand_core = { version = "0.10", default-features = false }
+zeroize = { version = "1.8", default-features = false }
 rotortree = { version = "0.20.0", default-features = false }
 # keccak through tiny-keccak, which the guest patches to the accelerated fork.
 alloy-primitives = { version = "1.7.3", default-features = false, features = ["tiny-keccak"] }

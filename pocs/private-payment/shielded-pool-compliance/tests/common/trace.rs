@@ -1085,6 +1085,8 @@ impl Session {
                     key: key.into(),
                     aad: aad.into(),
                     ciphertext: owned(&element.ciphertext),
+                    slot: None,
+                    context: None,
                 }),
                 opened: None,
             }));

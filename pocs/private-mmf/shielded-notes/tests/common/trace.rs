@@ -2494,6 +2494,8 @@ impl Trace {
                     key: VIEWING.into(),
                     aad: aad.into(),
                     ciphertext: owned(element),
+                    slot: None,
+                    context: None,
                 }),
                 opened: None,
             }));

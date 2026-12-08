@@ -1,6 +1,7 @@
 //! Records demo traces (`crates/trace-recorder`). After each phase the tracer reads the blocks
 //! anvil mined since the last step and the batch data the parties received, and builds steps
-//! from them: transactions, batch proofs, batch data messages and the notes each bank opened.
+//! from them: transactions, batch proofs, batch data messages and the notes each bank opens.
+//! Notes are sealed (sealring suite v2): the trace declares each day key that opens one.
 //! Each step then gets the wallets of every persona.
 #![allow(dead_code)]
 
@@ -19,9 +20,21 @@ use host::{
         DemoToken,
         EEZ,
         PolicyContract,
+        ProofAdapter,
     },
     roles::Member,
     scenario::Scenario,
+};
+use k256::{
+    Scalar,
+    elliptic_curve::PrimeField,
+};
+use risc0_zkvm::{
+    ReceiptClaim,
+    sha::{
+        Digest,
+        Digestible,
+    },
 };
 use serde_json::{
     Value,
@@ -43,24 +56,31 @@ use trace_recorder::{
     Cell,
     Chain,
     CircuitDef,
+    Codec,
     Contract,
     Event,
     Field,
+    FieldType,
     Header,
     Hex,
+    Kem,
+    Key,
+    LayoutField,
     Level,
     MapRefs,
     Message,
     Note,
+    NoteDomain,
+    NoteLayout,
     Observer,
     ObserverRole,
-    Opened,
     Persona,
     Phase,
     Plain,
     Proof,
     Recorder,
     SCHEMA_VERSION,
+    Sealed,
     State,
     Step,
     Str,
@@ -70,17 +90,28 @@ use trace_recorder::{
 };
 use zone_core::{
     Hash,
+    ZoneHasher,
     model::{
+        ciphertext,
         leg::LegData,
         note::Note as ZoneNote,
     },
-    primitives::sizes::{
-        LEG_DATA,
-        NOTE,
-        PLACE,
-        TERMS,
+    primitives::{
+        hash::ZoneId,
+        sizes::{
+            LEG_CT,
+            LEG_DATA,
+            LEG_PLAINTEXT,
+            NOTE,
+            NOTE_CT,
+            PLACE,
+            TERMS,
+        },
     },
 };
+
+const NOTE_DOMAIN: &str = "zone-note";
+const LEG_DOMAIN: &str = "zone-leg";
 
 pub const POC: &str = "pocs/private-repo/eez-member";
 pub const SOURCE: &str = "crates/host/tests/traces.rs";
@@ -161,9 +192,16 @@ const TERMS_COPY: [(&str, &str); 10] = [
     ),
 ];
 
-const SIMPLIFICATIONS: [&str; 7] = [
+/// Real proofs: the `trace` feature without `RISC0_DEV_MODE=1`. The tests' plain runs and
+/// dev-mode recordings use mock seals.
+pub fn real() -> bool {
+    cfg!(feature = "trace") && std::env::var("RISC0_DEV_MODE").as_deref() != Ok("1")
+}
+
+const MOCK_PROOFS: &str = "Proofs are RISC Zero dev-mode receipts: every statement runs and its output is checked, but no proof is generated, and the chain checks seals with RISC Zero's mock verifier.";
+
+const SIMPLIFICATIONS: [&str; 6] = [
     "Ethereum is a local anvil chain whose block times the demo sets, so batch times and deadlines do not depend on proving time.",
-    "Proofs are RISC Zero dev-mode receipts: every statement runs and its output is checked, but no proof is generated, and the chain checks seals with RISC Zero's mock verifier.",
     "Every party runs in one process. Each keeps its own keys and rebuilds the zone state from Ethereum events and the batch data it receives.",
     "Batch data reaches the parties through one shared board in memory, standing in for the sequencer's and the committee's network messages.",
     "The banks send deals to the sequencer directly, without a relay, so the sequencer learns which bank sends each deal.",
@@ -288,8 +326,11 @@ pub struct Tracer {
     roots: BTreeSet<Hash>,
     pub legs: BTreeMap<(Hash, u8), Loc>,
     cms: BTreeMap<Hash, Loc>,
+    /// Each note ciphertext by its commitment, with the number of its leg's anchor.
+    cts: BTreeMap<Hash, ([u8; NOTE_CT], u64)>,
     notes: BTreeMap<Hash, u32>,
     pending: Vec<Artifact<'static>>,
+    zone_ids: Vec<ZoneId>,
 }
 
 /// The persona id suffix of zone `k`.
@@ -471,7 +512,13 @@ impl Tracer {
             }
             name(dep.policy, format!("{z}Policy contract"));
             name(dep.adapter, format!("{z}Proof adapter"));
-            name(dep.verifier, format!("{z}RISC Zero verifier (mock)"));
+            name(
+                dep.verifier,
+                format!(
+                    "{z}RISC Zero {} verifier",
+                    if real() { "Groth16" } else { "mock" }
+                ),
+            );
             name(dep.token, format!("{z}T-bill token"));
         }
         let header = Header {
@@ -480,8 +527,12 @@ impl Tracer {
             scenario: scenario.into(),
             title: title.to_string().into(),
             summary: summary.to_string().into(),
-            simplifications: SIMPLIFICATIONS.iter().map(|s| Str::from(*s)).collect(),
-            mock_proofs: true,
+            simplifications: SIMPLIFICATIONS
+                .iter()
+                .chain((!real()).then_some(&MOCK_PROOFS))
+                .map(|s| Str::from(*s))
+                .collect(),
+            mock_proofs: !real(),
             source: SOURCE.into(),
             map: MapRefs {
                 use_case: "private-repo".into(),
@@ -530,8 +581,19 @@ impl Tracer {
                     public_inputs: vec!["claim digest".into()],
                 },
             ],
-            note_domains: vec![],
-            note_layouts: vec![],
+            note_domains: vec![
+                NoteDomain {
+                    id: NOTE_DOMAIN.into(),
+                    kem: Kem::K256,
+                    tag: "zone/note-ct".into(),
+                },
+                NoteDomain {
+                    id: LEG_DOMAIN.into(),
+                    kem: Kem::K256,
+                    tag: "zone/leg-ct".into(),
+                },
+            ],
+            note_layouts: layouts(zones),
             terms: TERMS_COPY
                 .iter()
                 .map(|(term, means)| Term {
@@ -547,8 +609,10 @@ impl Tracer {
             roots: BTreeSet::new(),
             legs: BTreeMap::new(),
             cms: BTreeMap::new(),
+            cts: BTreeMap::new(),
             notes: BTreeMap::new(),
             pending: vec![],
+            zone_ids: zones.iter().map(|s| *s.env.zh().zone_id()).collect(),
         }
     }
 
@@ -580,13 +644,47 @@ impl Tracer {
         id
     }
 
-    /// A note the next step opens: its plaintext as `by` read it.
-    pub fn opened(
+    /// Declares key `id` of `persona` once: `secret` opens what is sealed to its point.
+    pub fn key(&mut self, persona: &str, id: &str, secret: &Scalar, opens: &str) {
+        let keys = &mut self
+            .rec
+            .header_mut()
+            .personas
+            .iter_mut()
+            .find(|p| &*p.id == persona)
+            .expect("a declared persona")
+            .keys;
+        if keys.iter().all(|k| &*k.id != id) {
+            keys.push(Key {
+                id: id.to_string().into(),
+                secret: hex(&secret.to_repr()),
+                opens: opens.to_string().into(),
+            });
+        }
+    }
+
+    /// Names `owner` in each layout field that holds an owner, so a consumer shows the bank.
+    fn label_owner(&mut self, owner: &Hash, name: &str) {
+        for layout in &mut self.rec.header_mut().note_layouts {
+            let Codec::Fixed { fields, .. } = &mut layout.codec else {
+                continue;
+            };
+            for f in fields.iter_mut().filter(|f| f.name.ends_with("owner")) {
+                f.labels.insert(hex(owner), name.to_string().into());
+            }
+        }
+    }
+
+    /// A leg ciphertext for the next step, sealed to `key` of `recipient` (slot 0).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sealed_leg(
         &mut self,
         label: &str,
         recipient: &str,
+        key: &str,
         at: Loc,
-        plaintext: Value,
+        leg: &LegData,
+        zone: &ZoneId,
     ) -> u32 {
         let id = self.id();
         self.pending.push(Artifact::Note(Note {
@@ -595,11 +693,16 @@ impl Tracer {
             recipient: recipient.to_string().into(),
             carried_by: at.carrier,
             element: at.element,
-            sealed: None,
-            opened: Some(Opened {
-                plaintext,
-                decrypted_by: recipient.to_string().into(),
+            sealed: Some(Sealed {
+                domain: LEG_DOMAIN.into(),
+                layout: "leg".into(),
+                key: key.to_string().into(),
+                aad: hex(&ciphertext::leg_aad(&leg.match_id, leg.index)),
+                ciphertext: hex(&leg.leg_ct),
+                slot: Some(0),
+                context: Some(hex(zone)),
             }),
+            opened: None,
         }));
         id
     }
@@ -759,16 +862,28 @@ impl Tracer {
             events,
             input: Some(hex(input)),
         }));
-        if let Ok(call) = EEZ::postAndVerifyBatchCall::abi_decode(input) {
-            for seal in &call.batch.proofs {
-                self.proof(out, "batch", seal, Some(id));
-            }
+        // Each zone has its own program keys; a call names its zone by its proof adapter. A
+        // zone that chose a new adapter is the one zone of its storyline.
+        for (adapter, circuit, seal, journal) in
+            verified(&zones[0].env.chain, receipt.transaction_hash)
+        {
+            let zone = zones
+                .iter()
+                .find(|s| s.env.zone.deployment.adapter == adapter)
+                .or((zones.len() == 1).then_some(&zones[0]))
+                .expect("a verify call goes to a zone's proof adapter");
+            let program = &zone.env.zone.program;
+            let key = match circuit {
+                "batch" => program.batch_key(),
+                _ => program.leg_key(),
+            };
+            let claim = ReceiptClaim::ok(Digest::from_bytes(key), journal).digest();
+            self.proof(out, circuit, &seal, claim.as_bytes(), id);
         }
         if let Ok(call) = PolicyContract::appendCall::abi_decode(input)
             && call.kind == 1
         {
-            for (k, seal) in [&call.seal0, &call.seal1].into_iter().enumerate() {
-                self.proof(out, "leg", seal, Some(id));
+            for k in 0..2 {
                 let data = &call.entry[k * LEG_DATA..(k + 1) * LEG_DATA];
                 if let Some(leg) = LegData::decode(data) {
                     self.place(
@@ -860,6 +975,9 @@ impl Tracer {
                 carrier: at.carrier,
                 element: at.element * 4 + j as u32,
             });
+            self.cts
+                .entry(*cm)
+                .or_insert((leg.note_ct[j], leg.anchor.number));
         }
     }
 
@@ -867,37 +985,44 @@ impl Tracer {
         &mut self,
         out: &mut Vec<Artifact<'static>>,
         circuit: &str,
-        seal: &Bytes,
-        by: Option<u32>,
+        seal: &[u8],
+        claim: &[u8],
+        by: u32,
     ) {
-        assert!(seal.len() >= 36, "a mock seal is selector ‖ claim digest");
         let id = self.id();
         out.push(Artifact::Proof(Proof {
             id,
-            system: "risc0 (dev mode, mock seal)".into(),
+            system: if real() {
+                "risc0 (Groth16)"
+            } else {
+                "risc0 (dev mode, mock seal)"
+            }
+            .into(),
             circuit: circuit.to_string().into(),
-            public_inputs: vec![hex(&seal[4..36])],
+            public_inputs: vec![hex(claim)],
             bytes: hex(seal),
             precomputed: false,
-            verified_by: by,
+            verified_by: Some(by),
         }));
     }
 
-    /// A note artifact for each unspent note a bank holds that no step recorded yet.
+    /// A note artifact for each unspent note a bank holds that no step recorded yet, sealed
+    /// to the bank's day key for the day of its leg's anchor (SPEC 4.9).
     fn new_notes(
         &mut self,
         zones: &mut [&mut Scenario],
         out: &mut Vec<Artifact<'static>>,
     ) {
+        let n = zones.len();
         for (k, s) in zones.iter_mut().enumerate() {
-            let zh = s.env.zh();
-            let names = owner_names(s);
-            for who in ["northgate", "harbour"] {
+            let env = s.env.clone();
+            let zh = env.zh();
+            for (who, bank) in
+                [("northgate", "Northgate Bank"), ("harbour", "Harbour Bank")]
+            {
                 for (_, symbol, asset) in assets(s, k) {
-                    let env = s.env.clone();
                     let member = member(s, who);
-                    let owned = member.notes(&env, &asset).expect("notes");
-                    for o in owned {
+                    for o in member.notes(&env, &asset).expect("notes") {
                         let cm = o.note.cm(&zh);
                         if self.notes.contains_key(&cm) {
                             continue;
@@ -906,6 +1031,26 @@ impl Tracer {
                         let Some(&at) = self.cms.get(&cm) else {
                             continue;
                         };
+                        let (ct, anchor) = self.cts[&cm];
+                        let batch_time = member.follower.state().ledger.history
+                            [anchor as usize]
+                            .batch_time;
+                        let day = (batch_time / 86_400) as u32;
+                        let dsk = member.dsk(&env, day);
+                        let slot = (1..=2)
+                            .find(|&j| {
+                                ciphertext::open_note_ct(&zh, &dsk, j, &ct, &cm).is_some()
+                            })
+                            .expect("a bank reads its own note");
+                        let key = format!("day {day}{}", ["", " (zone B)"][k]);
+                        let z = zone_label(n, k);
+                        self.key(
+                            who,
+                            &key,
+                            &dsk,
+                            &format!("{z}notes sealed to {bank} on day {day}"),
+                        );
+                        self.label_owner(&o.note.owner, bank);
                         let id = self.id();
                         out.push(Artifact::Note(Note {
                             id,
@@ -913,11 +1058,16 @@ impl Tracer {
                             recipient: who.into(),
                             carried_by: at.carrier,
                             element: at.element,
-                            sealed: None,
-                            opened: Some(Opened {
-                                plaintext: note_json(s, &names, &o.note),
-                                decrypted_by: who.into(),
+                            sealed: Some(Sealed {
+                                domain: NOTE_DOMAIN.into(),
+                                layout: "note".into(),
+                                key: key.into(),
+                                aad: hex(&cm),
+                                ciphertext: hex(&ct),
+                                slot: Some(slot),
+                                context: Some(hex(zh.zone_id())),
                             }),
+                            opened: None,
                         }));
                         self.notes.insert(cm, id);
                     }
@@ -926,20 +1076,28 @@ impl Tracer {
         }
     }
 
-    /// Checks the trace; under the `trace` feature, writes it to `$EEZ_TRACE_DIR` or
-    /// `tasks/eez-member-traces/` at the repository root. The proofs are mock, so the trace
-    /// does not go to the PoC's `traces/`.
+    /// Checks the trace; under the `trace` feature, writes it. With real proofs it goes to the
+    /// PoC's `traces/`; with mock proofs to `$EEZ_TRACE_DIR` or `tasks/eez-member-traces/` at
+    /// the repository root, never to `traces/`.
     pub fn finish(self) {
-        self.rec.check(no_sealed).expect("trace checks");
+        let zones = self.zone_ids.clone();
+        let open = |d: &NoteDomain<'_>, k: &Key<'_>, s: &Sealed<'_>| {
+            open_sealed(&zones, d, k, s)
+        };
+        self.rec.check(open).expect("trace checks");
         if cfg!(feature = "trace") {
-            let dir = std::env::var("EEZ_TRACE_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| {
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../../../../tasks/eez-member-traces")
-                });
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let dir = if real() {
+                root.join("../../traces")
+            } else {
+                std::env::var("EEZ_TRACE_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| {
+                        root.join("../../../../../tasks/eez-member-traces")
+                    })
+            };
             let path = dir.join(format!("{}.jsonl", self.scenario));
-            self.rec.finish(&path, no_sealed).expect("write trace");
+            self.rec.finish(&path, open).expect("write trace");
             eprintln!("wrote {}", path.display());
         }
     }
@@ -964,15 +1122,6 @@ pub fn owner_names(s: &mut Scenario) -> BTreeMap<Hash, String> {
         }
     }
     names
-}
-
-pub fn note_json(s: &Scenario, names: &BTreeMap<Hash, String>, note: &ZoneNote) -> Value {
-    json!({
-        "asset": symbol(s, &note.asset),
-        "amount": note.amount.to_string(),
-        "owner": hexs(&note.owner),
-        "owner name": names.get(&note.owner).map_or("a joint loan note", String::as_str),
-    })
 }
 
 /// What one place of a leg plaintext holds.
@@ -1293,13 +1442,144 @@ fn events(receipt: &TransactionReceipt) -> Vec<Event<'static>> {
     out
 }
 
-/// Every note is recorded opened: eez-member encrypts with its own scheme, not sealring.
-fn no_sealed(
-    _: &trace_recorder::NoteDomain<'_>,
-    _: &trace_recorder::Key<'_>,
-    _: &trace_recorder::Sealed<'_>,
+/// Each proof that transaction `tx` verified, in call order, with the adapter it called, from anvil's call trace: the
+/// proof adapter's `verify` (a batch; its journal is the public inputs hash) and `verifyLeg`
+/// (a leg; its journal is the leg data). Read from the calls, because EEZ derives the batch
+/// journal on chain.
+fn verified(
+    chain: &host::chain::Chain,
+    tx: alloy::primitives::B256,
+) -> Vec<(Address, &'static str, Vec<u8>, Vec<u8>)> {
+    let trace: Value = chain
+        .block_on(chain.provider.raw_request(
+            "debug_traceTransaction".into(),
+            (tx, json!({ "tracer": "callTracer" })),
+        ))
+        .expect("call trace");
+    fn walk(call: &Value, out: &mut Vec<(Address, &'static str, Vec<u8>, Vec<u8>)>) {
+        let input = call["input"]
+            .as_str()
+            .and_then(|h| alloy::hex::decode(h).ok())
+            .unwrap_or_default();
+        let to = call["to"]
+            .as_str()
+            .and_then(|a| a.parse().ok())
+            .unwrap_or_default();
+        if let Ok(c) = ProofAdapter::verifyCall::abi_decode(&input) {
+            out.push((to, "batch", c.proof.to_vec(), c.publicInputsHash.to_vec()));
+        } else if let Ok(c) = ProofAdapter::verifyLegCall::abi_decode(&input) {
+            out.push((to, "leg", c.seal.to_vec(), c.legData.to_vec()));
+        }
+        for sub in call["calls"].as_array().into_iter().flatten() {
+            walk(sub, out);
+        }
+    }
+    let mut out = vec![];
+    walk(&trace, &mut out);
+    out
+}
+
+/// Opens a sealed note or leg as a consumer would: sealring `open_slot` under the note's
+/// context, then the commitment or `match_id` check of SPEC 4.9. A leg ciphertext's
+/// `match_id` names a cross-zone leg's partner, so each other zone is tried as partner.
+pub fn open_sealed(
+    zones: &[ZoneId],
+    domain: &NoteDomain<'_>,
+    key: &Key<'_>,
+    sealed: &Sealed<'_>,
 ) -> Option<Vec<u8>> {
-    None
+    let zone: ZoneId = (**sealed.context.as_ref()?).try_into().ok()?;
+    let zh = ZoneHasher::new(zone);
+    let sk: [u8; 32] = (*key.secret).try_into().ok()?;
+    let sk = Option::<Scalar>::from(Scalar::from_repr(sk.into()))?;
+    let slot = sealed.slot?;
+    if &*domain.id == NOTE_DOMAIN {
+        let ct: &[u8; NOTE_CT] = (*sealed.ciphertext).try_into().ok()?;
+        let cm: Hash = (*sealed.aad).try_into().ok()?;
+        return Some(
+            ciphertext::open_note_ct(&zh, &sk, slot, ct, &cm)?
+                .encode()
+                .to_vec(),
+        );
+    }
+    let ct: &[u8; LEG_CT] = (*sealed.ciphertext).try_into().ok()?;
+    let (match_id, index) = sealed.aad.split_first_chunk::<32>()?;
+    let partners =
+        std::iter::once(None).chain(zones.iter().filter(|z| **z != zone).map(Some));
+    partners
+        .into_iter()
+        .find_map(|p| ciphertext::open_leg_ct(&zh, &sk, ct, match_id, *index.first()?, p))
+        .map(|pt| pt.to_vec())
+}
+
+/// The note layout (SPEC 4.7, 176 bytes) and the leg plaintext layout (4.9, 2528 bytes):
+/// salt, the two rules, then four spent and four created places. Asset fields name their
+/// asset; owner labels are added as banks receive notes.
+fn layouts(zones: &[&Scenario]) -> Vec<NoteLayout<'static>> {
+    let asset_labels = || -> BTreeMap<Hex<'static>, Str<'static>> {
+        zones
+            .iter()
+            .enumerate()
+            .flat_map(|(k, s)| {
+                assets(s, k).map(|(_, symbol, a)| {
+                    (hex(&a), format!("{symbol}{}", ["", " (zone B)"][k]).into())
+                })
+            })
+            .collect()
+    };
+    let field = |name: String, offset: usize, ty: FieldType| LayoutField {
+        name: name.into(),
+        offset: offset as u32,
+        ty,
+        labels: BTreeMap::new(),
+    };
+    let record = |prefix: &str, base: usize| {
+        let p = |n: &str| format!("{prefix}{n}");
+        let mut asset = field(p("asset"), base, FieldType::Bytes32);
+        asset.labels = asset_labels();
+        vec![
+            asset,
+            field(p("amount"), base + 32, FieldType::U128),
+            field(p("owner"), base + 48, FieldType::Bytes32),
+        ]
+    };
+    let mut note = record("", 0);
+    note.extend([
+        field("data".into(), 80, FieldType::Bytes32),
+        field("rho".into(), 112, FieldType::Bytes32),
+        field("rseed".into(), 144, FieldType::Bytes32),
+    ]);
+    let mut leg = vec![
+        field("salt".into(), 0, FieldType::Bytes32),
+        field("rule of leg 0".into(), 32, FieldType::Bytes32),
+        field("rule of leg 1".into(), 64, FieldType::Bytes32),
+    ];
+    for i in 0..8 {
+        let prefix = if i < 4 {
+            format!("spent {} ", i + 1)
+        } else {
+            format!("created {} ", i - 3)
+        };
+        leg.extend(record(&prefix, 32 + TERMS + i * PLACE));
+    }
+    vec![
+        NoteLayout {
+            id: "note".into(),
+            label: "Zone note".into(),
+            codec: Codec::Fixed {
+                len: NOTE as u32,
+                fields: note,
+            },
+        },
+        NoteLayout {
+            id: "leg".into(),
+            label: "Leg plaintext".into(),
+            codec: Codec::Fixed {
+                len: LEG_PLAINTEXT as u32,
+                fields: leg,
+            },
+        },
+    ]
 }
 
 const ACTION_NAMES: [&str; 3] = ["halt", "resume", "choose adapter"];

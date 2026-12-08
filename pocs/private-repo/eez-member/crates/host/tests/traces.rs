@@ -1,7 +1,8 @@
 //! Demo traces of the eez-member zone, three storylines. Each test runs its storyline on anvil and
 //! checks the trace it records; `--features trace` also writes it (see `trace::Tracer::finish`).
-//! With the feature, the statements run as RISC Zero dev-mode receipts (`RISC0_DEV_MODE=1`);
-//! without it, natively. Needs `forge` and `anvil`.
+//! With the feature, the statements are proved and the chain verifies Groth16 seals, or with
+//! `RISC0_DEV_MODE=1` they run as dev-mode receipts under the mock verifier; without it, they
+//! run natively. Needs `forge` and `anvil`.
 mod trace;
 
 use host::{
@@ -65,22 +66,17 @@ fn on_large_stack(test: impl FnOnce() + Send + 'static) {
 /// `forge script --broadcast` writes `contracts/broadcast`, so deployments run one at a time.
 static FORGE: Mutex<()> = Mutex::new(());
 
-fn mode() -> Mode {
-    if cfg!(feature = "trace") {
-        assert_eq!(
-            std::env::var("RISC0_DEV_MODE").as_deref(),
-            Ok("1"),
-            "record traces with RISC0_DEV_MODE=1"
-        );
-        Mode::Prove
-    } else {
-        Mode::Native
+fn mode() -> (Mode, Verifier) {
+    match (cfg!(feature = "trace"), trace::real()) {
+        (false, _) => (Mode::Native, Verifier::Mock),
+        (true, false) => (Mode::Prove, Verifier::Mock),
+        (true, true) => (Mode::Prove, Verifier::Groth16),
     }
 }
 
 fn deployed() -> Scenario {
     let _forge = FORGE.lock().unwrap_or_else(PoisonError::into_inner);
-    Scenario::deploy(mode(), Verifier::Mock).expect("deployment")
+    Scenario::deploy(mode().0, mode().1).expect("deployment")
 }
 
 // ---------------------------------------------------------------------------------------
@@ -791,7 +787,6 @@ fn disclose(t: &mut Tracer, zones: &mut [&mut Scenario]) {
         .expect("day keys")
         .get(&ak)
         .expect("Northgate's day key");
-    let dpk = regulator.dpk(&env, &ak, day).expect("dpk");
     regulator.follower.sync().expect("sync");
     let zh = env.zh();
     let read: Vec<_> = regulator
@@ -804,13 +799,12 @@ fn disclose(t: &mut Tracer, zones: &mut [&mut Scenario]) {
             let pt = ciphertext::open_leg_ct(
                 &zh,
                 &dsk,
-                &dpk,
                 &leg.leg_ct,
                 &leg.match_id,
                 leg.index,
                 applied.partner.as_ref(),
             )?;
-            Some(((leg.match_id, leg.index), pt))
+            Some((leg.clone(), pt))
         })
         .collect();
     assert!(
@@ -831,12 +825,29 @@ fn disclose(t: &mut Tracer, zones: &mut [&mut Scenario]) {
         json!({ "grant": 1, "approved": true, "day key shares released": shares.len() }),
     );
     let names = trace::owner_names(s);
-    for (key, pt) in &read {
-        let at = *t.legs.get(key).expect("a recorded carrier for each leg");
-        t.opened(
+    let key = format!("Northgate day {day}");
+    t.key(
+        "regulator",
+        &key,
+        &dsk,
+        &format!("Northgate Bank's records of day {day}, released under grant 1"),
+    );
+    let zone = *zh.zone_id();
+    for (leg, pt) in &read {
+        let at = *t
+            .legs
+            .get(&(leg.match_id, leg.index))
+            .expect("a recorded carrier for each leg");
+        t.sealed_leg(
             "Northgate's leg, read under grant 1",
             "regulator",
+            &key,
             at,
+            leg,
+            &zone,
+        );
+        t.state(
+            "Northgate's leg, as the regulator reads it",
             leg_json(s, &names, pt),
         );
     }
@@ -880,7 +891,7 @@ fn eez_trading_day() {
         let mut a = deployed();
         let mut b = {
             let _forge = FORGE.lock().unwrap_or_else(PoisonError::into_inner);
-            a.join(&zone::B, Verifier::Mock).expect("zone B deployment")
+            a.join(&zone::B, mode().1).expect("zone B deployment")
         };
         let mut t = Tracer::new(
             "eez_trading_day",

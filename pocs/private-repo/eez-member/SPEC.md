@@ -232,8 +232,7 @@ The following parties and assumptions are trusted. This document makes no claim 
 | Group | secp256k1 with generator `G` and order `n`. A point is 33 bytes in compressed SEC1 form. |
 | Signature | BIP-340 Schnorr over secp256k1. A signature key is a 32-byte x-only public key. |
 | Key agreement | ECDH over secp256k1. The shared secret is the 32-byte x-coordinate of `e·P`. |
-| Key derivation | HKDF-SHA256 ([RFC 5869](#71-normative)) with an empty salt and a 32-byte output. |
-| Encryption | ChaCha20-Poly1305 ([RFC 8439](#71-normative)). |
+| Encryption | sealring suite v2 ([4.9](#49-leg-ciphertexts)): ECDH, HKDF-SHA256 ([RFC 5869](#71-normative)) and ChaCha20-Poly1305 ([RFC 8439](#71-normative)). |
 | Pseudorandom function | HMAC-SHA256 ([RFC 2104](#71-normative)). |
 | Merkle node | `H("zone/node", left ‖ right)`. |
 | Lean Merkle tree | A binary tree over a list of leaves, for the commitment tree, the history tree and `D`. Level 0 holds the leaves in order. Each level pairs its nodes from the left, and each pair's parent on the next level is its Merkle node. A last node with no pair moves to the next level unchanged. The root is the one node of the top level. An empty tree has the root `0^32`. A path holds one sibling for each level where the node on the path has a pair. The leaf's index and the leaf count fix those levels, so a path opens under a root with a leaf count. |
@@ -293,7 +292,6 @@ Integers are unsigned and big-endian unless stated. `u8`, `u16`, `u32`, `u64` an
 | `zone/points` | Signed list of day points |
 | `zone/member` | Registry key of a member entry |
 | `zone/listing` | Owner listing a member signs |
-| `zone/wrap` | HKDF info for a key wrap |
 | `zone/asset` | Asset entry leaf |
 | `zone/update` | Registry update message |
 | `zone/inbox` | Inbox accumulator |
@@ -438,13 +436,13 @@ Agent legs are issue, redeem and seize. An issue consumes nothing and creates no
 
 ### 4.9 Leg ciphertexts
 
-A note ciphertext is `epk ‖ w_0 ‖ w_1 ‖ w_2 ‖ ct`, 33 + 3 × 48 + 192 = 369 bytes. `ct` encrypts the 176-byte note under a fresh key `K`, with `aad = cm`. `w_0`, `w_1` and `w_2` wrap `K` under one fresh ephemeral key `e` with `epk = e·G`. `w_0` is for `agent_enc` of the note's asset, and `w_1` and `w_2` are for the note's readers in order. A wrap with no reader is 48 random bytes.
+Each ciphertext is a sealring suite v2 envelope ([sealring](#71-normative)) over secp256k1, with `zone_id` as its context: `0x02 ‖ 0x01 ‖ u8(N) ‖ epk ‖` N slots `‖ payload_commit ‖ ct`. `epk = e·G` for a fresh ephemeral key `e`. Each 80-byte slot wraps a fresh content key `K` for one reader's point, and a slot with no reader is 80 random bytes. `payload_commit` is 32 bytes, and `ct` encrypts the plaintext under a key derived from `K`, with the `aad` below. The prover supplies `e`, `K` and the random slots, so the leg statement recomputes each envelope.
 
-A leg ciphertext is `epk ‖ w_0 ‖ ct`, with `w_0` for the subject and `aad = match_id ‖ u8(index)`. Its plaintext is `salt ‖ terms ‖` eight places, four consumed then four created. A place is a 176-byte record followed by the `ak` of its first and second readers, with zero bytes where there is none: 240 bytes. Consumed place `j` holds the note or voucher of nullifier slot `j`. Created place `j` holds the note of commitment slot `j`. An unused place is zero bytes. A voucher's place has both reader fields zero, and a note's place has a nonzero first reader. The plaintext is 32 + 576 + 8 × 240 = 2528 bytes, its `ct` is 2544 bytes, and the leg ciphertext is 33 + 48 + 2544 = 2625 bytes.
+A note ciphertext has three slots, with the domain tag `zone/note-ct` and `aad = cm`. Slot 0 is for `agent_enc` of the note's asset, and slots 1 and 2 are for the note's readers in order. `ct` encrypts the 176-byte note, and the note ciphertext is 3 + 33 + 3 × 80 + 32 + 192 = 500 bytes.
 
-Each wrap is `ChaCha20-Poly1305(k_w, nonce = 0, K)` with `k_w = HKDF-SHA256(ikm = ECDH(e, P), info = H("zone/wrap", epk ‖ P ‖ u8(pos)))`, where `P` is the recipient's point and `pos` the wrap's position. A `ct` is `ChaCha20-Poly1305(K, nonce = 0, plaintext, aad)`. Each key encrypts one message, so the zero nonce is safe.
+A leg ciphertext has one slot, for the subject, with the domain tag `zone/leg-ct` and `aad = match_id ‖ u8(index)`. Its plaintext is `salt ‖ terms ‖` eight places, four consumed then four created. A place is a 176-byte record followed by the `ak` of its first and second readers, with zero bytes where there is none: 240 bytes. Consumed place `j` holds the note or voucher of nullifier slot `j`. Created place `j` holds the note of commitment slot `j`. An unused place is zero bytes. A voucher's place has both reader fields zero, and a note's place has a nonzero first reader. The plaintext is 32 + 576 + 8 × 240 = 2528 bytes, its `ct` is 2544 bytes, and the leg ciphertext is 3 + 33 + 80 + 32 + 2544 = 2692 bytes.
 
-An unused note ciphertext, and the leg ciphertext and each note ciphertext of a padding leg, are a fresh point `e·G` followed by random bytes of full length. ChaCha20-Poly1305 does not commit to its key, so a reader MUST recompute `cm` or `match_id` from a decrypted plaintext and discard the plaintext if it does not match.
+An unused note ciphertext, and the leg ciphertext and each note ciphertext of a padding leg, are the header `0x02 ‖ 0x01 ‖ u8(N)`, a fresh point `e·G` and random bytes of full length. A reader MUST recompute `cm` or `match_id` from a decrypted plaintext and discard the plaintext if it does not match.
 
 ### 4.10 Matches and batches
 
@@ -466,8 +464,8 @@ An unused note ciphertext, and the leg ciphertext and each note ciphertext of a 
 | `nullifiers` | 4 × 32 | An unused slot `j` holds `pad(0, j)`. |
 | `commitments` | 4 × 32 | An unused slot `j` holds `pad(1, j)`. |
 | `withdrawal` | 56 | A withdrawal record, or `0^56`. |
-| `leg_ct` | 2625 | Leg ciphertext. |
-| `note_ct` | 4 × 369 | Note ciphertexts. Slot `j` encrypts the note in commitment slot `j`. |
+| `leg_ct` | 2692 | Leg ciphertext. |
+| `note_ct` | 4 × 500 | Note ciphertexts. Slot `j` encrypts the note in commitment slot `j`. |
 
 A batch settles matches as pairs of legs with one `match_id`, indexes 0 and 1, and one anchor. For each match it verifies each leg proof of a match not from the inbox against the leg program key, checks that the history leaf at the anchor's number has the anchor's hash, and checks the validity rule of [4.12](#412-time). It inserts each nullifier slot into the nullifier tree and appends each commitment slot to the commitment tree. A nullifier already in the tree, or already inserted by this batch or this leg, fails the match. A match that fails a check is void when it comes from the inbox, and makes the batch invalid when the sequencer includes it. A batch applies its due inbox entries in order, then the other registry updates, then the other matches. A match inserts and appends the slots of leg 0 before those of leg 1, each in slot order. A padding slot opens to no note.
 
@@ -543,7 +541,7 @@ The policy contract records `applied`, the number of entries batches have applie
 - **Match**: `leg_key ‖` the public outputs of the match's two legs, with `leg_key` 32 bytes. The append carries the two leg proofs. The policy contract writes its current proof adapter's leg program key as `leg_key`, verifies both proofs through that proof adapter, and does not store them. The batch voids a match entry whose `leg_key` is not its own leg program key, takes the public outputs without verifying the proofs again, and judges validity with `T = τ_i`.
 - **Registry update**: the update of [4.6](#46-registry).
 
-The policy contract rejects an append whose length is not the one its kind fixes: 68 bytes for a deposit, 8972 bytes for a match before the policy contract writes `leg_key`, and 286, 138, 138 or 299 bytes for a registry update of kind 0, 1, 2 or 3. It rejects any other registry update kind. Each due entry then fits a batch.
+The policy contract rejects an append whose length is not the one its kind fixes: 68 bytes for a deposit, 10154 bytes for a match before the policy contract writes `leg_key`, and 286, 138, 138 or 299 bytes for a registry update of kind 0, 1, 2 or 3. It rejects any other registry update kind. Each due entry then fits a batch.
 
 ### 4.14 Ethereum binding
 
@@ -986,6 +984,7 @@ sequenceDiagram
 - [RFC 2104: HMAC: Keyed-Hashing for Message Authentication](https://www.rfc-editor.org/rfc/rfc2104)
 - [RFC 5869: HMAC-based Extract-and-Expand Key Derivation Function (HKDF)](https://www.rfc-editor.org/rfc/rfc5869)
 - [RFC 8439: ChaCha20 and Poly1305 for IETF Protocols](https://www.rfc-editor.org/rfc/rfc8439)
+- [sealring 0.4](https://github.com/ethsystems/works/tree/sealring-v0.4.0/crates/sealring): suite v2, several readers per envelope
 - [BCP 14](https://www.rfc-editor.org/info/bcp14): [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119) and [RFC 8174](https://www.rfc-editor.org/rfc/rfc8174)
 
 ### 7.2 Informative
