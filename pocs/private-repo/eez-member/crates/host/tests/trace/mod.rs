@@ -1006,8 +1006,9 @@ impl Tracer {
         }));
     }
 
-    /// A note artifact for each unspent note a bank holds that no step recorded yet, sealed
-    /// to the bank's day key for the day of its leg's anchor (SPEC 4.9).
+    /// A note artifact for each unspent note a bank holds, and each loan note it drew, that no
+    /// step recorded yet, sealed to the bank's day key for the day of its leg's anchor (SPEC
+    /// 4.9). A loan note is the one note whose `data` is not zero: the draw's match ID (4.11).
     fn new_notes(
         &mut self,
         zones: &mut [&mut Scenario],
@@ -1022,8 +1023,15 @@ impl Tracer {
             {
                 for (_, symbol, asset) in assets(s, k) {
                     let member = member(s, who);
-                    for o in member.notes(&env, &asset).expect("notes") {
-                        let cm = o.note.cm(&zh);
+                    let held = member.notes(&env, &asset).expect("notes");
+                    let loans = member.loans.iter().filter_map(|l| l.note);
+                    let notes: Vec<(ZoneNote, bool)> = held
+                        .iter()
+                        .map(|o| (o.note, false))
+                        .chain(loans.filter(|n| n.asset == asset).map(|n| (n, true)))
+                        .collect();
+                    for (note, loan) in notes {
+                        let cm = note.cm(&zh);
                         if self.notes.contains_key(&cm) {
                             continue;
                         }
@@ -1050,11 +1058,17 @@ impl Tracer {
                             &dsk,
                             &format!("{z}notes sealed to {bank} on day {day}"),
                         );
-                        self.label_owner(&o.note.owner, bank);
+                        if !loan {
+                            self.label_owner(&note.owner, bank);
+                        }
                         let id = self.id();
                         out.push(Artifact::Note(Note {
                             id,
-                            label: format!("{symbol} note").into(),
+                            label: format!(
+                                "{symbol} {}note",
+                                ["", "loan "][loan as usize]
+                            )
+                            .into(),
                             recipient: who.into(),
                             carried_by: at.carrier,
                             element: at.element,
