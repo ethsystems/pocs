@@ -49,6 +49,7 @@ Use `[repo]` for repository-wide changes (CI, templates, docs).
   - a demo of every SPEC 6 phase.
 
   The demo runs natively with mock seals, in dev mode with each guest's journal checked against the native output, or with real proofs and Groth16 batch seals verified on chain.
+- **Added**: `eez-member` demo traces of three storylines: a trading day across two zones, a loan default with a collateral claim, and a stress run with forced inclusion, a halt and an adapter switch. The traces also show refused actions: a swap without its rule proof, a draw over the credit limit and an early claim. Every run of `tests/traces.rs` checks its trace.
 
 ### [private-payment]
 - **Added**: shielded-pool-compliance trace `compliance_upgrade_refuses_old_transfer`: governance swaps in a policy that hard-blocks single payments over the threshold, and a payment the old policy let through is refused afterwards. The test builds the v2 circuits and verifiers from `circuits/upgrade/policy.nr` at run time.
