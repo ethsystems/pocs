@@ -58,6 +58,7 @@ use trace_recorder::{
     BalanceKind,
     Cell,
     Chain,
+    Chapter,
     CircuitDef,
     Codec,
     Event,
@@ -226,6 +227,11 @@ impl Scenario {
         self != Self::Withdraw
     }
 
+    /// The counterparty as the subject of a `sees` sentence.
+    fn subject(self) -> &'static str {
+        if self.pays_bob() { "Bob" } else { "The payee" }
+    }
+
     fn refuses(self) -> bool {
         matches!(
             self,
@@ -364,7 +370,13 @@ impl Tracer {
             plain: plain(
                 "Alice's account is funded with 1,000 USDC",
                 "The operator lists USDC as a token the pool accepts and mints 1,000 test USDC to Alice's public account. A live deployment would use real USDC that Alice already holds.",
-                &[],
+                "Set up",
+                None,
+                &alike(
+                    self.scenario,
+                    &OBSERVERS,
+                    "sees the operator list USDC on the pool and mint 1,000 USDC to Alice's public account.",
+                ),
             ),
             roles: BTreeMap::new(),
             artifacts: vec![listed, minted],
@@ -423,10 +435,13 @@ impl Tracer {
             plain: plain(
                 "Alice moves 1,000 USDC into the pool",
                 "Alice's public account sends 1,000 USDC to the pool, and the pool publishes a sealed note, which only her viewing key opens. The note is stamped with the current epoch, so the pool can later check that it was not spent in any closed epoch.",
-                &[(
-                    "public",
-                    "The public sees that Alice's account deposited 1,000 USDC in epoch 0, but not who owns the new note.",
-                )],
+                "Deposit",
+                Some("Deposit 1,000 USDC into the pool"),
+                &alike(
+                    self.scenario,
+                    &OBSERVERS,
+                    "sees that Alice's account deposited 1,000 USDC in epoch 0, but not who owns the new note.",
+                ),
             ),
             roles: BTreeMap::new(),
             artifacts: vec![approved, proof, deposited, note],
@@ -473,7 +488,13 @@ impl Tracer {
             plain: plain(
                 "Alice's wallet starts a chain proof for her note",
                 "On her own machine, the wallet makes the first link of a chain proof, which will show that the note was not spent in any closed epoch. Nothing is published.",
-                &[],
+                "Start proof",
+                Some("Start the chain proof for your note"),
+                &alike(
+                    self.scenario,
+                    &OBSERVERS,
+                    "sees nothing; the wallet makes this proof on Alice's own machine.",
+                ),
             ),
             roles: BTreeMap::new(),
             artifacts: vec![proof],
@@ -510,12 +531,15 @@ impl Tracer {
                 &format!(
                     "The pool files away one summary value of the notes spent in epoch {frozen} and starts an empty list for epoch {next}. It keeps one value per closed epoch instead of a growing list of every spent note."
                 ),
-                &[(
-                    "public",
+                &format!("Close epoch {frozen}"),
+                Some(&format!("Close epoch {frozen}")),
+                &alike(
+                    self.scenario,
+                    &OBSERVERS,
                     &format!(
-                        "The public sees that epoch {frozen} closed and its summary value, but nothing about any note."
+                        "sees that epoch {frozen} closed and its summary value, but nothing about any note."
                     ),
-                )],
+                ),
             ),
             roles: BTreeMap::new(),
             artifacts: vec![tx],
@@ -565,7 +589,13 @@ impl Tracer {
             plain: plain(
                 "Alice's wallet shows her note was not spent in epoch 0",
                 "The wallet adds a link to the chain proof showing that the note was not spent in the closed epoch 0. It rebuilds that epoch's list of spent notes from public data on her own machine, so no server learns which note it checked.",
-                &[],
+                "Show unspent",
+                Some("Show your note was not spent in epoch 0"),
+                &alike(
+                    self.scenario,
+                    &OBSERVERS,
+                    "sees nothing; the wallet rebuilds the epoch 0 list from public data and sends no request.",
+                ),
             ),
             roles: BTreeMap::new(),
             artifacts: vec![proof, state],
@@ -633,16 +663,24 @@ impl Tracer {
         });
         let evidence = [proof.id(), message.id()];
         let unpublished = row(&[message.id()], [(Level::Hidden, HANDED_OFF); 6]);
+        let unseen = alike(
+            self.scenario,
+            &["public", "counterparty"],
+            "sees nothing; the proof goes to the relayer off the chain.",
+        );
         let (title, plain, relayer) = match kind {
             SpendKind::Transfer => (
                 "Alice proves the transfer spend, which verifies her chain proof recursively, and hands it to the relayer",
                 plain(
                     "Alice prepares a payment of 600 USDC to Bob",
                     "Her wallet proves that she owns an unspent note and that the payment adds up, without showing which note or how much. It passes the proof to a relayer, who submits it for her.",
-                    &[(
+                    "Prepare payment",
+                    Some("Prove a payment of 600 USDC to Bob"),
+                    &[unseen, vec![(
                         "relayer",
-                        "The relayer learns that the request came from Alice's wallet and spends a note from epoch 0, but not the amounts or who is paid.",
-                    )],
+                        "The relayer learns that the request came from Alice's wallet and spends a note from epoch 0, so it can link the payment to her deposit. It can tell the payment is in USDC, the only token the pool lists, but not the amounts or who is paid.".to_string(),
+                    )]]
+                    .concat(),
                 ),
                 row(&evidence, relayer_transfer_cells()),
             ),
@@ -651,10 +689,13 @@ impl Tracer {
                 plain(
                     "Alice prepares a 1,000 USDC payout to the payee",
                     "Her wallet proves that she owns an unspent note worth the payout, without showing which note. It passes the proof to a relayer, who submits it for her.",
-                    &[(
+                    "Prepare payout",
+                    Some("Prove a payout of 1,000 USDC to the payee"),
+                    &[unseen, vec![(
                         "relayer",
-                        "The relayer learns the payee, the amount and that the request came from Alice's wallet.",
-                    )],
+                        "The relayer learns the payee, the amount in USDC and that the request came from Alice's wallet. The note's epoch 0 stamp also links the payout to her deposit.".to_string(),
+                    )]]
+                    .concat(),
                 ),
                 row(
                     &evidence,
@@ -772,6 +813,7 @@ impl Tracer {
             .join(format!("{}.jsonl", self.scenario.file()));
         let mut header = self.header;
         header.terms = terms(&header, &self.steps);
+        header.chapters = chapters(self.scenario, &self.steps);
         let mut recorder = Recorder::new(header);
         for step in self.steps {
             recorder.push(step);
@@ -861,6 +903,8 @@ impl Tracer {
                     plain: plain(
                         "Alice pays Bob 600 USDC inside the pool",
                         "The relayer adds a record-keeping proof that marks Alice's note as spent in this epoch's list, and the pool checks both proofs together. Bob gets a sealed note for 600 USDC, and Alice gets one for her 400 USDC change.",
+                        "Pay",
+                        Some("Submit Alice's payment to Bob"),
                         &[
                             (
                                 "public",
@@ -869,6 +913,10 @@ impl Tracer {
                             (
                                 "counterparty",
                                 "Bob opens his note and sees 600 USDC. The note does not name Alice, but the epoch 0 link to her deposit is open to him as it is to the public.",
+                            ),
+                            (
+                                "relayer",
+                                "The relayer knows the payment is Alice's, since her wallet sent it the request. Like the public, it can tell the payment is in USDC and links to her deposit, but not the amounts or that Bob was paid.",
                             ),
                         ],
                     ),
@@ -919,10 +967,22 @@ impl Tracer {
                     plain: plain(
                         "The payee receives 1,000 USDC from the pool",
                         "The relayer adds a record-keeping proof that marks Alice's note as spent in this epoch's list, and the pool checks both proofs before it pays out. The payout is public; the proof hides which note paid it.",
-                        &[(
-                            "public",
-                            "The public sees 1,000 USDC go to the payee. Because the pool holds a single note from epoch 0, it can tell that the money came from Alice's deposit.",
-                        )],
+                        "Pay out",
+                        Some("Submit Alice's payout to the payee"),
+                        &[
+                            (
+                                "public",
+                                "The public sees 1,000 USDC go to the payee. Because the pool holds a single note from epoch 0, it can tell that the money came from Alice's deposit.",
+                            ),
+                            (
+                                "counterparty",
+                                "The payee sees 1,000 USDC arrive in its account. Like the public, it can tell that the money came from Alice's deposit, because the pool holds a single note from epoch 0.",
+                            ),
+                            (
+                                "relayer",
+                                "The relayer sees the same public payout and knows it is Alice's, since her wallet sent it the request.",
+                            ),
+                        ],
                     ),
                     roles: self.counterparty(),
                     artifacts: Vec::new(),
@@ -934,13 +994,15 @@ impl Tracer {
     }
 
     fn rejected(&self, tx: u32, message: u32, revert: &str) -> Step<'static> {
-        let (title, plain_title, body) = match self.scenario {
+        let (title, plain_title, body, label, command) = match self.scenario {
             Scenario::ReplayedTransfer => (
                 format!(
                     "The pool refuses the relayer's replayed transfer: the insertion verifier reverts with {revert}, because the pool feeds it activeNullifierRoot, which the first submission moved past the proof's pre_active_root"
                 ),
                 "A second submission of the payment is refused",
                 "The relayer sends the same payment again. Its record-keeping proof was made against the list of spent notes as it stood before the first submission, so the pool refuses it and no money moves.",
+                "Refused replay",
+                "Send Alice's payment to Bob again",
             ),
             Scenario::StaleEpoch => (
                 format!(
@@ -948,6 +1010,8 @@ impl Tracer {
                 ),
                 "A payment proved before the epoch closed is refused",
                 "Alice's proof shows her note unspent up to epoch 1, but the pool is now in epoch 2. The pool checks every spend proof against the current epoch, so it refuses this one and no money moves.",
+                "Refused payment",
+                "Submit Alice's payment after epoch 1 has closed",
             ),
             Scenario::MismatchedInsertion => (
                 format!(
@@ -955,6 +1019,8 @@ impl Tracer {
                 ),
                 "The relayer cannot record a different spend",
                 "The relayer pairs Alice's proof with a record-keeping proof that marks a different note as spent. The pool checks both proofs against the one list in the call, so the pair fails and no money moves.",
+                "Refused record",
+                "Submit Alice's payment with a record of a different note",
             ),
             Scenario::Transfer | Scenario::Withdraw => {
                 panic!("{revert}: the golden path refuses nothing")
@@ -974,10 +1040,20 @@ impl Tracer {
             plain: plain(
                 plain_title,
                 body,
-                &[(
-                    "public",
-                    "The public sees nothing: the relayer checks the call before it sends it and never sends this one.",
-                )],
+                label,
+                Some(command),
+                &[
+                    alike(
+                        self.scenario,
+                        &["public", "counterparty"],
+                        "sees nothing: the relayer checks the call before it sends it and never sends this one.",
+                    ),
+                    vec![(
+                        "relayer",
+                        "The relayer sees the pool refuse the call. It knows the payment came from Alice's wallet, links to her deposit through its epoch 0 note and is in USDC, but not the amounts or who is paid.".to_string(),
+                    )],
+                ]
+                .concat(),
             ),
             roles: self.counterparty(),
             artifacts: Vec::new(),
@@ -1388,17 +1464,47 @@ fn same_for_all(evidence: &[u32], cells: Cells) -> Observations {
 }
 
 /// A step's copy for a reader who does not know the protocol (SPEC Section 5.7).
-fn plain(title: &str, body: &str, sees: &[(&str, &str)]) -> Option<Plain<'static>> {
+fn plain<S: AsRef<str>>(
+    title: &str,
+    body: &str,
+    label: &str,
+    command: Option<&str>,
+    sees: &[(&str, S)],
+) -> Option<Plain<'static>> {
     Some(Plain {
         title: title.to_string().into(),
         body: body.to_string().into(),
+        label: Some(label.to_string().into()),
+        command: command.map(|c| c.to_string().into()),
         sees: sees
             .iter()
             .map(|(observer, sentence)| {
-                (observer.to_string().into(), sentence.to_string().into())
+                (
+                    observer.to_string().into(),
+                    sentence.as_ref().to_string().into(),
+                )
             })
             .collect(),
     })
+}
+
+/// One `sees` sentence per observer: each names its subject, then says `rest`.
+fn alike(
+    scenario: Scenario,
+    observers: &[&'static str],
+    rest: &str,
+) -> Vec<(&'static str, String)> {
+    observers
+        .iter()
+        .map(|&observer| {
+            let subject = match observer {
+                "public" => "The public",
+                "counterparty" => scenario.subject(),
+                _ => "The relayer",
+            };
+            (observer, format!("{subject} {rest}"))
+        })
+        .collect()
 }
 
 /// The words a re-record would change: titles, the summary, the simplifications,
@@ -1412,12 +1518,19 @@ fn words_of(header: &Header<'_>, steps: &[Step<'_>]) -> Vec<String> {
             .iter()
             .map(|t| format!("{}: {}", t.term, t.means)),
     );
+    words.extend(header.chapters.iter().map(|c| {
+        format!(
+            "{} {:?}: {} | {} | {}",
+            c.id, c.steps, c.title, c.preview, c.recap
+        )
+    }));
     for step in steps {
         words.push(step.title.to_string());
         words.push(format!("{:?}", step.phase));
         if let Some(plain) = &step.plain {
             words.push(plain.title.to_string());
             words.push(plain.body.to_string());
+            words.push(format!("{:?} {:?}", plain.label, plain.command));
             words.extend(plain.sees.iter().map(|(o, s)| format!("{o} sees: {s}")));
         }
         for (observer, row) in &step.observations {
@@ -1482,6 +1595,71 @@ const TERMS: [(&str, &str); 9] = [
         "A mock of the USDC stablecoin deployed for this run, with 6 decimal places, that any account can mint.",
     ),
 ];
+
+/// Deposit, close epoch 0, then the scenario's spend: the first two flow steps,
+/// the next two, and the rest.
+fn chapters(scenario: Scenario, steps: &[Step<'_>]) -> Vec<Chapter<'static>> {
+    let flow: Vec<usize> = (0..steps.len())
+        .filter(|&i| !matches!(steps[i].phase, Phase::Setup))
+        .collect();
+    let (id, title, preview, recap) = match scenario {
+        Scenario::Transfer => (
+            "pay",
+            "Pay Bob",
+            "Alice pays Bob 600 USDC through a relayer.",
+            "Bob holds a note for 600 USDC and Alice one for her 400 USDC change. The public saw a payment but not the amounts or who was paid, and in this run it can link the payment to Alice's deposit.",
+        ),
+        Scenario::Withdraw => (
+            "pay-out",
+            "Pay out",
+            "Alice pays out her full 1,000 USDC to a payee's public account through a relayer.",
+            "The payee received 1,000 USDC in public. The proof hides which note paid, but with a single note from epoch 0 in the pool, the public can link the payout to Alice's deposit.",
+        ),
+        Scenario::ReplayedTransfer => (
+            "pay-and-replay",
+            "Pay, then replay",
+            "Alice pays Bob 600 USDC through a relayer, and the relayer then sends the same payment a second time.",
+            "The first payment went through and the second was refused, so the note was spent once. The relayer never sent the refused call, so the public did not see the attempt.",
+        ),
+        Scenario::StaleEpoch => (
+            "late-payment",
+            "Late payment",
+            "Alice proves a payment of 600 USDC to Bob, but the operator closes epoch 1 before the relayer submits it.",
+            "The pool refused the payment, because Alice's proof covered her note only up to epoch 1. The relayer never sent the call, so the public and Bob never saw the payment.",
+        ),
+        Scenario::MismatchedInsertion => (
+            "mismatched-record",
+            "Mismatched record",
+            "Alice proves a payment of 600 USDC to Bob, and the relayer pairs it with a record-keeping proof for a different note.",
+            "The pool refused the pair, so a relayer cannot leave Alice's note off the list of spent notes. The relayer never sent the call, so the public and Bob saw nothing.",
+        ),
+    };
+    [
+        (
+            "deposit",
+            "Deposit",
+            "Alice moves 1,000 USDC from her public account into the pool.",
+            "Alice now holds a sealed note for 1,000 USDC and the first link of its chain proof. The public saw her deposit and its amount, but not who owns the note.",
+            &flow[..2],
+        ),
+        (
+            "close-epoch",
+            "Close epoch 0",
+            "The operator closes epoch 0, and Alice's wallet shows that her note was not spent in it.",
+            "The pool keeps one summary value for epoch 0. Alice's wallet extended her chain proof on her own machine, so no one saw which note it checked.",
+            &flow[2..4],
+        ),
+        (id, title, preview, recap, &flow[4..]),
+    ]
+    .map(|(id, title, preview, recap, steps)| Chapter {
+        id: id.into(),
+        title: title.into(),
+        preview: preview.into(),
+        recap: recap.into(),
+        steps: steps.to_vec(),
+    })
+    .into()
+}
 
 /// The terms the header's and the steps' plain copy uses.
 fn terms(header: &Header<'_>, steps: &[Step<'_>]) -> Vec<Term<'static>> {
@@ -1647,6 +1825,7 @@ fn header(scenario: Scenario, token: Address, accounts: &Accounts) -> Header<'st
             codec: Codec::Json,
         }],
         terms: Vec::new(),
+        chapters: Vec::new(),
     }
 }
 

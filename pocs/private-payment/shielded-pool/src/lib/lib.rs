@@ -1,4 +1,7 @@
 pub mod adapters;
-pub mod crypto;
-pub mod domain;
 pub mod ports;
+
+pub use shielded_pool_core::{
+    crypto,
+    domain,
+};

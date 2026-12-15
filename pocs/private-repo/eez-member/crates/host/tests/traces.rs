@@ -85,6 +85,7 @@ fn deployed() -> Scenario {
 
 const MONEY: [&str; 4] = ["sender", "recipient", "amount", "asset"];
 const DEAL: [&str; 5] = ["sender", "recipient", "amount", "asset", "terms"];
+const BATCH_SEES: &str = "the new zone state, its proof and the batch time";
 const ON_ETHEREUM: &str = "Ethereum sees a new zone root and a proof. Legs carry only nullifiers, commitments and ciphertexts.";
 const UNDER_GRANT: &str = "Only under a grant on this bank and day, which a second committee party must approve.";
 
@@ -282,8 +283,9 @@ fn deploy_step(t: &mut Tracer, zones: &mut [&mut Scenario]) {
             "The deployer puts the zone's contracts on Ethereum and registers the zone with the Ethereum Economic Zone (EEZ). Ethereum then accepts a new zone state only with a proof that the zone's rules were kept."
         },
     )
+    .label("Deploy")
     .cells(governance())
-    .sees("public", "The public sees the contracts, their settings and the empty starting state.");
+    .everyone_sees("the contracts, their settings and the empty starting state");
     t.step(zones, spec);
 }
 
@@ -304,7 +306,12 @@ fn register(t: &mut Tracer, zones: &mut [&mut Scenario], k: usize) {
     )
     .roles(&[("sequencer", sequencer(k)), ("regulator", regulator(k))])
     .cells(registry())
+    .label("Admit")
     .sees("public", "The public sees the zone move to a new state with a proof. It does not see who was admitted.")
+    .sees("sequencer", "The sequencer applies the new entries, so it sees which banks, assets and asset agents were admitted.")
+    .sees("counterparty", "Each bank sees which banks, assets and asset agents were admitted.")
+    .sees("agent", "Each asset agent sees which banks, assets and asset agents were admitted.")
+    .sees("regulator", "The regulator sits on the committee and sees which banks, assets and asset agents were admitted.")
     .blocks(1);
     t.step(zones, spec);
 }
@@ -322,8 +329,14 @@ fn owners_and_rules(t: &mut Tracer, zones: &mut [&mut Scenario], k: usize) {
         format!("{z}Banks open accounts and the asset agents turn on the rules"),
         "Each bank opens one account per asset, and each asset agent approves it. The agents also choose the kinds of deal their asset may take part in: transfers, the GBP-for-EUR swap and secured intraday loans.",
     )
+    .label("Open accounts")
     .roles(&[("sequencer", sequencer(k)), ("regulator", regulator(k)), ("agent", agent(k, "gbp_agent"))])
     .cells(registry())
+    .sees("public", "The public sees the zone move to a new state with a proof. It does not see the accounts or the rules.")
+    .sees("sequencer", "The sequencer applies the updates, so it sees each account and the kinds of deal each asset allows.")
+    .sees("counterparty", "Each bank sees each account and the kinds of deal each asset allows.")
+    .sees("agent", "Each asset agent sees each account and the kinds of deal each asset allows.")
+    .sees("regulator", "The regulator sits on the committee and sees each account and the kinds of deal each asset allows.")
     .blocks(1);
     t.step(zones, spec);
 }
@@ -354,7 +367,11 @@ fn issue(t: &mut Tracer, zones: &mut [&mut Scenario], k: usize, setup: bool) {
             .set("agent", "sender", Visible, "The agent issues the note itself."),
     )
     .sees("public", "The public sees one new zone state and a proof. It does not see the amounts or who received them.")
+    .label("Issue")
     .sees("agent", "The GBP agent issued Northgate's note and can read it. It cannot read Harbour's EUR.")
+    .sees("sequencer", "The sequencer sees that the GBP and EUR agents each sent an issue of their asset. It cannot see the amounts or who received them.")
+    .sees("counterparty", "Northgate sees the 1,000,000 GBP issued to it.")
+    .sees("regulator", "The regulator can read the issues only under a grant on one of the banks for this day.")
     .blocks(1);
     t.step(zones, spec);
 }
@@ -380,6 +397,8 @@ fn swap(t: &mut Tracer, zones: &mut [&mut Scenario], setup: bool) {
     .sees("counterparty", "Harbour agreed the terms and receives 100,000 GBP.")
     .sees("agent", "The GBP agent reads Harbour's new 100,000 GBP note and Northgate's 900,000 GBP change. It cannot read the EUR side.")
     .sees("regulator", "The regulator can read the deal only under a grant on one of the banks for this day.")
+    .label("Swap")
+    .command("Swap 100,000 GBP for Harbour's 115,000 EUR")
     .blocks(1);
     t.step(zones, spec);
 }
@@ -403,6 +422,12 @@ fn shield(t: &mut Tracer, zones: &mut [&mut Scenario], setup: bool) {
     .roles(&[("sequencer", "sequencer"), ("regulator", "regulator"), ("agent", ethereum.1)])
     .cells(public_move("recipient", "The deposit carries a lock. The zone owner that will receive the note stays hidden."))
     .sees("public", "The public sees Northgate's address deposit 500,000 T-bill tokens.")
+    .sees("sequencer", "The sequencer sees the same public deposit. It does not see which zone owner will receive the tokens.")
+    .sees("counterparty", "No other bank takes part in a deposit.")
+    .sees("agent", "The T-bill agent sees the same public deposit. It does not see which zone owner will receive the tokens.")
+    .sees("regulator", "The regulator sees the same public deposit. It does not see which zone owner will receive the tokens.")
+    .label("Deposit")
+    .command("Deposit 500,000 T-bill tokens into the zone's contract")
     .blocks(1);
     t.step(zones, deposit);
     let due = Spec::new(
@@ -417,6 +442,9 @@ fn shield(t: &mut Tracer, zones: &mut [&mut Scenario], setup: bool) {
     )
     .roles(&[("sequencer", "sequencer"), ("regulator", "regulator")])
     .cells(empty_batch())
+    .everyone_sees(BATCH_SEES)
+    .label("Take in")
+    .command("Post the batch that takes in the deposit")
     .blocks(1);
     t.step(zones, due);
     let shield = Spec::new(
@@ -439,6 +467,12 @@ fn shield(t: &mut Tracer, zones: &mut [&mut Scenario], setup: bool) {
             .set("agent", "sender", KeyGated, "It opens the new T-bill note."),
     )
     .sees("public", "The public sees a new zone state. It can guess that the deposit was claimed, but not by which zone owner.")
+    .sees("sequencer", "The sequencer can guess that Northgate's deposit was claimed. It cannot see which zone owner holds the new note.")
+    .sees("counterparty", "No other bank takes part in a shield.")
+    .sees("agent", "The T-bill agent reads the new 500,000 T-bill note and whose it is.")
+    .sees("regulator", "The regulator can read the new note only under a grant on Northgate for this day.")
+    .label("Shield")
+    .command("Turn the deposit into a private T-bill note")
     .blocks(1);
     t.step(zones, shield);
 }
@@ -485,7 +519,12 @@ fn draw(t: &mut Tracer, zones: &mut [&mut Scenario], setup: bool, missed: bool) 
     .roles(&DEAL_ROLES)
     .cells(deal(Some("It sees the principal and, at repayment, the amount repaid, which fixes rate times tenor.")))
     .sees("public", "The public sees one new zone state and a proof. It cannot tell that a loan was made.")
-    .sees("agent", "The GBP agent reads the 80,000 GBP Northgate receives. The T-bill agent sees T-bills locked in a loan note, without the cash terms.")
+    .sees("agent", "The GBP agent reads the 80,000 GBP note Northgate receives, which gives it the principal. It cannot open the loan note, which holds T-bills.")
+    .sees("sequencer", "The sequencer learns that Northgate sent a deal. It cannot read the assets, the amounts or the loan terms.")
+    .sees("counterparty", "Harbour agreed the terms: it lends 80,000 GBP for one hour against 100,000 T-bills.")
+    .sees("regulator", "The regulator can read the loan only under a grant on one of the banks for this day.")
+    .label("Borrow")
+    .command("Borrow 80,000 GBP from Harbour against 100,000 T-bills")
     .blocks(1);
     t.step(zones, spec);
     assert_eq!(
@@ -516,6 +555,11 @@ fn repay(t: &mut Tracer, zones: &mut [&mut Scenario]) {
     .cells(deal(Some("With the principal it saw at the draw, the repayment fixes rate times tenor, and the timing suggests the tenor.")))
     .sees("public", "The public sees one new zone state and a proof.")
     .sees("counterparty", "Harbour receives 80,001 GBP.")
+    .sees("sequencer", "The sequencer learns that Northgate sent a deal. It cannot read the assets, the amounts or the other bank.")
+    .sees("agent", "The GBP agent reads the 80,001 GBP Harbour receives. With the 80,000 GBP it saw at the draw, it can work out the interest.")
+    .sees("regulator", "The regulator can read the repayment only under a grant on one of the banks for this day.")
+    .label("Repay")
+    .command("Repay Harbour 80,001 GBP")
     .blocks(1);
     t.step(zones, spec);
 }
@@ -537,6 +581,12 @@ fn unshield(t: &mut Tracer, zones: &mut [&mut Scenario]) {
     .roles(&[("sequencer", "sequencer"), ("regulator", "regulator"), ("agent", "tbill_agent")])
     .cells(public_move("sender", "The zone owner whose note is spent stays hidden.").set("agent", "sender", KeyGated, "It opens the spent T-bill note's change."))
     .sees("public", "The public sees a withdrawal of 100,000 T-bill tokens to Northgate's address. It does not see which notes paid for it.")
+    .sees("sequencer", "The sequencer sees the same public withdrawal. It does not see which notes paid for it.")
+    .sees("counterparty", "No other bank takes part in a withdrawal.")
+    .sees("agent", "The T-bill agent sees the public withdrawal and reads the spent note's change, so it knows whose notes paid for it.")
+    .sees("regulator", "The regulator sees the same public withdrawal. It does not see which notes paid for it.")
+    .label("Withdraw")
+    .command("Move 100,000 T-bills back to your Ethereum address")
     .blocks(1);
     t.step(zones, out);
     let pay = Spec::new(
@@ -550,6 +600,13 @@ fn unshield(t: &mut Tracer, zones: &mut [&mut Scenario]) {
     )
     .roles(&[("sequencer", "sequencer"), ("regulator", "regulator"), ("agent", "tbill_agent")])
     .cells(public_move("sender", "The transfer comes from the zone's contract."))
+    .sees("public", "The public sees the zone's contract send 100,000 T-bill tokens to Northgate's address.")
+    .sees("sequencer", "The sequencer sees the same public transfer to Northgate's address.")
+    .sees("counterparty", "No other bank takes part in a payout.")
+    .sees("agent", "The T-bill agent sees the same public transfer to Northgate's address.")
+    .sees("regulator", "The regulator sees the same public transfer to Northgate's address.")
+    .label("Collect")
+    .command("Collect 100,000 T-bill tokens on Ethereum")
     .blocks(1);
     t.step(zones, pay);
 }
@@ -685,6 +742,12 @@ fn over_limit_draw(t: &mut Tracer, zones: &mut [&mut Scenario]) {
     .roles(&roles("northgate", "gbp_agent"))
     .cells(refused())
     .sees("public", "Nothing reaches Ethereum.")
+    .sees("sequencer", "The sequencer sees nothing; the leg fails at Harbour and never leaves the bank.")
+    .sees("counterparty", "Northgate knows the terms, since the two banks agreed them before either proved its side.")
+    .sees("agent", "The GBP agent sees nothing; the leg never leaves Harbour.")
+    .sees("regulator", "The regulator sees nothing; the leg never leaves Harbour, so there is no record to read.")
+    .label("Refused loan")
+    .command("Lend Northgate 90,000 GBP against 100,000 T-bills")
     .blocks(0);
     t.step(zones, spec);
 }
@@ -715,6 +778,12 @@ fn unproven_swap(t: &mut Tracer, zones: &mut [&mut Scenario]) {
     .roles(&DEAL_ROLES)
     .cells(refused())
     .sees("public", "Nothing reaches Ethereum.")
+    .sees("sequencer", "The sequencer sees nothing; the leg fails at Northgate and never leaves the bank.")
+    .sees("counterparty", "Harbour knows the terms, since the two banks agreed them before either proved its side.")
+    .sees("agent", "The GBP agent sees nothing; the leg never leaves Northgate.")
+    .sees("regulator", "The regulator sees nothing; the leg never leaves Northgate, so there is no record to read.")
+    .label("Refused swap")
+    .command("Send your swap leg without its rule proof")
     .blocks(0);
     t.step(zones, spec);
 }
@@ -740,6 +809,11 @@ fn cross_zone(t: &mut Tracer, zones: &mut [&mut Scenario]) {
     .cells(deal(None))
     .sees("public", "The public sees both zones move to new states in one transaction. It cannot read the amounts, the assets or the banks.")
     .sees("regulator", "Each zone's regulator can read its own zone's leg, only under a grant.")
+    .sees("sequencer", "The sequencer learns that Northgate sent a deal. It cannot read the assets, the amounts or the other bank.")
+    .sees("counterparty", "Harbour agreed the terms and receives 100,000 GBP in zone A.")
+    .sees("agent", "The GBP agent reads Harbour's new 100,000 GBP note and Northgate's 800,000 GBP change. It cannot read the EUR side in zone B.")
+    .label("Cross-zone swap")
+    .command("Swap 100,000 GBP in zone A for Harbour's 115,000 EUR in zone B")
     .blocks(2);
     t.step(zones, spec);
 }
@@ -762,6 +836,9 @@ fn disclose(t: &mut Tracer, zones: &mut [&mut Scenario]) {
     )
     .roles(&[("sequencer", "sequencer"), ("regulator", "regulator")])
     .cells(empty_batch())
+    .everyone_sees(BATCH_SEES)
+    .label("Day ends")
+    .command("Post the first batch after the day ends")
     .blocks(1);
     t.step(zones, spec);
 
@@ -877,7 +954,12 @@ fn disclose(t: &mut Tracer, zones: &mut [&mut Scenario]) {
             .row("agent", &DEAL, Hidden, "The grant gives the asset agents nothing new."),
     )
     .sees("regulator", "The regulator sees each of Northgate's deals that day: amounts, assets and the other side.")
-    .sees("counterparty", "Harbour does not learn that Northgate was read.");
+    .sees("counterparty", "Harbour does not learn that Northgate was read.")
+    .sees("public", "The public sees nothing; the grant and the keys never reach Ethereum.")
+    .sees("sequencer", "The sequencer sees nothing; the grant never reaches it.")
+    .sees("agent", "The asset agents learn nothing new from the grant.")
+    .label("Read records")
+    .command("Read Northgate's records for the day");
     t.step(zones, spec);
 }
 
@@ -916,6 +998,36 @@ fn eez_trading_day() {
         repay(&mut t, zones);
         unshield(&mut t, zones);
         disclose(&mut t, zones);
+        t.chapters(&[
+            (
+                "swap",
+                "Swap",
+                "Northgate first tries a swap without its rule proof, then swaps GBP for EUR with Harbour in one zone and again across two zones.",
+                "The refused swap never left Northgate. Each valid swap settled both sides or neither, and the public saw only new zone states and proofs.",
+                &[7, 8, 9],
+            ),
+            (
+                "bring-in-t-bills",
+                "Bring in T-bills",
+                "Northgate moves 500,000 T-bill tokens from Ethereum into the zone and turns them into a private note.",
+                "The deposit was public, with Northgate's address and the amount. Once it became a private note, only the T-bill agent could read it, and the regulator only under a grant.",
+                &[10, 11, 12],
+            ),
+            (
+                "borrow",
+                "Borrow",
+                "Northgate borrows GBP from Harbour for one hour against its T-bills, after a first request for more than the T-bills cover.",
+                "The oversized loan was refused at Harbour and never left the bank. The public saw only new zone states, while the GBP agent could work out the interest from the notes it read.",
+                &[13, 14, 15],
+            ),
+            (
+                "close-the-day",
+                "Close the day",
+                "Northgate moves 100,000 T-bills back to Ethereum, the day ends, and the regulator reads Northgate's records for that day.",
+                "The withdrawal was public, but not which notes paid for it. Under a grant that a second committee member approved, the regulator read all of Northgate's deals of the day, and Harbour, the sequencer and the public learned nothing of it.",
+                &[16, 17, 18, 19],
+            ),
+        ]);
         finish(t);
     });
 }
@@ -949,6 +1061,9 @@ fn eez_loan_default() {
         )
         .roles(&[("sequencer", "sequencer"), ("regulator", "regulator")])
         .cells(empty_batch())
+        .everyone_sees(BATCH_SEES)
+        .label("Deadline")
+        .command("Post a batch one second before the claim time")
         .blocks(1);
         t.step(zones, spec);
 
@@ -976,6 +1091,12 @@ fn eez_loan_default() {
         .roles(&roles("northgate", "tbill_agent"))
         .cells(refused())
         .sees("public", "Nothing reaches Ethereum.")
+        .sees("sequencer", "The sequencer sees nothing; the claim fails at Harbour and never leaves the bank.")
+        .sees("counterparty", "Northgate knows the loan's terms, since the two banks agreed them before the loan.")
+        .sees("agent", "The T-bill agent sees nothing; the claim never leaves Harbour.")
+        .sees("regulator", "The regulator sees nothing; the claim never leaves Harbour, so there is no record to read.")
+        .label("Refused claim")
+        .command("Claim the T-bills one second early")
         .blocks(0);
         t.step(zones, spec);
 
@@ -992,6 +1113,9 @@ fn eez_loan_default() {
         )
         .roles(&[("sequencer", "sequencer"), ("regulator", "regulator")])
         .cells(empty_batch())
+        .everyone_sees(BATCH_SEES)
+        .label("Claim time")
+        .command("Post the batch that passes the claim time")
         .blocks(1);
         t.step(zones, spec);
 
@@ -1022,6 +1146,11 @@ fn eez_loan_default() {
         .cells(deal(Some("From the note the claim creates, it learns that the loan defaulted.")))
         .sees("public", "The public sees one new zone state and a proof.")
         .sees("agent", "The T-bill agent reads Harbour's new 100,000 T-bill note and learns that the loan defaulted.")
+        .sees("sequencer", "The sequencer learns that Harbour sent a deal. It cannot read the assets, the amounts or the other bank.")
+        .sees("counterparty", "Northgate knows the loan's terms and sees Harbour take its 100,000 T-bills.")
+        .sees("regulator", "The regulator can read the claim only under a grant on one of the banks for this day.")
+        .label("Claim")
+        .command("Take the 100,000 T-bills Northgate locked")
         .blocks(1);
         t.step(zones, spec);
         finish(t);
@@ -1068,6 +1197,12 @@ fn eez_stress_and_governance() {
                 .set("sequencer", "sender", Visible, "Harbour appends from its own Ethereum address."),
         )
         .sees("public", "The public sees that Harbour's address put an entry in the inbox. It cannot read the amount, the asset or the payee.")
+        .sees("sequencer", "The sequencer sees that Harbour's address put an entry in the inbox. It cannot read the amount, the asset or the payee.")
+        .sees("counterparty", "Northgate knows the payment: 5,000 EUR from Harbour.")
+        .sees("agent", "The EUR agent reads the 5,000 EUR note for Northgate and Harbour's change.")
+        .sees("regulator", "The regulator can read the payment only under a grant on one of the banks for this day.")
+        .label("Pay via inbox")
+        .command("Put a 5,000 EUR payment to Northgate in the inbox")
         .blocks(1);
         t.step(zones, append);
 
@@ -1101,46 +1236,54 @@ fn eez_stress_and_governance() {
         .roles(&roles("northgate", "eur_agent"))
         .cells(
             empty_batch()
+                .set("sequencer", "policy_state", Visible, "Harbour built and posted the batch.")
                 .set("public", "sender", Visible, "Harbour posts the batch from its own address.")
                 .row("public", &["recipient", "amount", "asset"], Hidden, ON_ETHEREUM)
                 .set("counterparty", "amount", Visible, "Northgate opens its new 5,000 EUR note."),
         )
         .sees("counterparty", "Northgate receives 5,000 EUR.")
+        .sees("public", "The public sees Harbour's address post a new zone state with a proof. It cannot read the amount, the asset or the payee.")
+        .sees("sequencer", "The sequencer sees the new zone state that Harbour posted.")
+        .sees("agent", "The EUR agent sees the new zone state that Harbour posted.")
+        .sees("regulator", "The regulator sees the new zone state that Harbour posted.")
+        .label("Self-post")
+        .command("Post the overdue batch yourself")
         .blocks(1);
         t.step(zones, post);
 
         let resumed = zones[0].halt_and_resume().expect("halt and resume");
         assert_eq!(resumed.halt_total, 3600);
-        for (actor, action, title, plain, body, cells) in [
-            (
-                "regulator",
-                "halt",
-                "Committee parties 1 and 2 approve a halt; the policy contract halts the zone",
-                "Two committee members pause the zone",
-                "Pausing the zone takes approvals from two of the three committee members on Ethereum. While it is paused, no batch settles and the zone's clock stops, so no loan deadline runs.",
-                governance(),
-            ),
-            (
-                "regulator",
-                "resume",
-                "One hour later, committee parties 1 and 3 approve a resume; the policy contract resumes the zone",
-                "Two committee members restart the zone an hour later",
-                "Any two committee members can restart the zone. Here the third member joins the regulator.",
-                governance(),
-            ),
-            (
-                "sequencer",
-                "submit",
-                "The sequencer posts the next batch; the zone's halt total h is 3,600 s",
-                "The zone carries on",
-                "The next batch settles as usual. The zone records that it was paused for one hour, and every deadline moves back by that hour.",
-                empty_batch(),
-            ),
+        for spec in [
+            Spec::new("regulator", "halt", "Committee parties 1 and 2 approve a halt; the policy contract halts the zone")
+                .plain(
+                    "Two committee members pause the zone",
+                    "Pausing the zone takes approvals from two of the three committee members on Ethereum. While it is paused, no batch settles and the zone's clock stops, so no loan deadline runs.",
+                )
+                .label("Pause")
+                .command("Approve a pause of the zone")
+                .cells(governance())
+                .everyone_sees("each approval and the pause on Ethereum"),
+            Spec::new("regulator", "resume", "One hour later, committee parties 1 and 3 approve a resume; the policy contract resumes the zone")
+                .plain(
+                    "Two committee members restart the zone an hour later",
+                    "Any two committee members can restart the zone. Here the third member joins the regulator.",
+                )
+                .label("Restart")
+                .command("Approve a restart of the zone")
+                .cells(governance())
+                .everyone_sees("each approval and the restart on Ethereum"),
+            Spec::new("sequencer", "submit", "The sequencer posts the next batch; the zone's halt total h is 3,600 s")
+                .plain(
+                    "The zone carries on",
+                    "The next batch settles as usual. The zone records that it was paused for one hour, and every deadline moves back by that hour.",
+                )
+                .label("Carry on")
+                .command("Post the next batch")
+                .cells(empty_batch())
+                .everyone_sees(BATCH_SEES),
         ] {
-            let spec = Spec::new(actor, action, title)
-                .plain(plain, body)
+            let spec = spec
                 .roles(&[("sequencer", "sequencer"), ("regulator", "regulator")])
-                .cells(cells)
                 .blocks(1);
             t.step(zones, spec);
         }
@@ -1148,47 +1291,72 @@ fn eez_stress_and_governance() {
         let old = zones[0].env.zone.deployment.adapter;
         let switched = zones[0].switch_adapter().expect("adapter switch");
         assert_ne!(switched.new_adapter, old);
-        for (actor, action, title, plain, body, cells) in [
-            (
-                "deployer",
-                "deploy",
-                "The deployer deploys a second proof adapter with the same verifier, program keys and approval addresses",
-                "A new proof adapter is deployed",
-                "The proof adapter is the contract that tells Ethereum how to check the zone's proofs. A new one is deployed next to the old one.",
-                governance(),
-            ),
-            (
-                "regulator",
-                "switch-adapter",
-                "Committee parties 1 and 2 approve the choice of the new adapter; the adapter timelock starts",
-                "Two committee members choose the new adapter",
-                "Changing the adapter takes two committee approvals and a waiting period counted in zone time, so a bank that does not accept the change has time to leave.",
-                governance(),
-            ),
-            (
-                "sequencer",
-                "submit",
-                "A batch before the adapter timelock ends is still checked by the old adapter",
-                "Batches still use the old adapter during the wait",
-                "Until the waiting period ends, Ethereum checks the zone's batches as before.",
-                empty_batch(),
-            ),
-            (
-                "sequencer",
-                "submit",
-                "A batch after the adapter timelock is checked by the new adapter",
-                "After the wait, batches use the new adapter",
-                "Once the waiting period has passed, the next batch is checked by the new adapter.",
-                empty_batch(),
-            ),
+        for spec in [
+            Spec::new("deployer", "deploy", "The deployer deploys a second proof adapter with the same verifier, program keys and approval addresses")
+                .plain(
+                    "A new proof adapter is deployed",
+                    "The proof adapter is the contract that tells Ethereum how to check the zone's proofs. A new one is deployed next to the old one.",
+                )
+                .label("Deploy adapter")
+                .command("Deploy a new proof adapter")
+                .cells(governance())
+                .everyone_sees("the new adapter on Ethereum"),
+            Spec::new("regulator", "switch-adapter", "Committee parties 1 and 2 approve the choice of the new adapter; the adapter timelock starts")
+                .plain(
+                    "Two committee members choose the new adapter",
+                    "Changing the adapter takes two committee approvals and a waiting period counted in zone time, so a bank that does not accept the change has time to leave.",
+                )
+                .label("Choose adapter")
+                .command("Approve the switch to the new adapter")
+                .cells(governance())
+                .everyone_sees("each approval and the start of the waiting period on Ethereum"),
+            Spec::new("sequencer", "submit", "A batch before the adapter timelock ends is still checked by the old adapter")
+                .plain(
+                    "Batches still use the old adapter during the wait",
+                    "Until the waiting period ends, Ethereum checks the zone's batches as before.",
+                )
+                .label("Old adapter")
+                .command("Post a batch during the wait")
+                .cells(empty_batch())
+                .everyone_sees(BATCH_SEES),
+            Spec::new("sequencer", "submit", "A batch after the adapter timelock is checked by the new adapter")
+                .plain(
+                    "After the wait, batches use the new adapter",
+                    "Once the waiting period has passed, the next batch is checked by the new adapter.",
+                )
+                .label("Switched")
+                .command("Post a batch after the wait")
+                .cells(empty_batch())
+                .everyone_sees(BATCH_SEES),
         ] {
-            let spec = Spec::new(actor, action, title)
-                .plain(plain, body)
+            let spec = spec
                 .roles(&[("sequencer", "sequencer"), ("regulator", "regulator")])
-                .cells(cells)
                 .blocks(1);
             t.step(zones, spec);
         }
+        t.chapters(&[
+            (
+                "pay-without-the-sequencer",
+                "Pay without the sequencer",
+                "The sequencer stops posting, and Harbour still pays Northgate 5,000 EUR through the inbox on Ethereum.",
+                "Harbour's payment settled without the sequencer. The public saw Harbour's address use the inbox, but not the amount, the asset or the payee.",
+                &[4, 5],
+            ),
+            (
+                "pause-and-restart",
+                "Pause and restart",
+                "Two committee members pause the zone, and an hour later two restart it.",
+                "Each approval was public on Ethereum. The zone's clock stopped while it was paused, so every deadline moved back by that hour.",
+                &[6, 7, 8],
+            ),
+            (
+                "change-the-proof-adapter",
+                "Change the proof adapter",
+                "The committee replaces the contract that checks the zone's proofs, with a waiting period before the change takes effect.",
+                "Each step was public on Ethereum. Batches used the old adapter until the waiting period ended, which gave any bank that did not accept the change time to leave.",
+                &[9, 10, 11, 12],
+            ),
+        ]);
         finish(t);
     });
 }

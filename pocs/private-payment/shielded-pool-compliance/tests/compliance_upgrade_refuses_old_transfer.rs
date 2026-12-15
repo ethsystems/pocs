@@ -9,7 +9,6 @@
 mod common;
 
 use std::{
-    future::Future,
     path::{
         Path,
         PathBuf,
@@ -17,30 +16,17 @@ use std::{
     process::Command,
 };
 
-use alloy::primitives::{
-    Address as AlloyAddress,
-    keccak256,
-};
+use alloy::primitives::Address as AlloyAddress;
 use common::{
     proof_backend::{
         prover,
         tool_path,
         use_mock_proofs,
     },
-    trace::{
-        ALICE,
-        BOB,
-        PoolCall,
-    },
     *,
 };
 use shielded_pool_compliance::{
-    adapters::{
-        bb_prover::BbProver,
-        ethereum_rpc::EthereumRpc,
-    },
-    domain::note::Note,
-    error::ChainError,
+    adapters::bb_prover::BbProver,
     policy::{
         commit::state_tag,
         reference::ReferencePolicy,
@@ -48,33 +34,22 @@ use shielded_pool_compliance::{
         tag_file::render,
     },
     ports::{
-        chain::{
-            ChainReader,
-            PolicyPair,
-            RegistrySnapshot,
-        },
-        merkle::LeafIndex,
+        chain::ChainReader,
         prover::Prover,
     },
-    types::{
-        Bytes32,
-        Epoch,
+    types::Bytes32,
+};
+use shielded_pool_compliance_core::{
+    run::{
+        Prepared,
+        Upgrade,
     },
-    wallet::{
-        self,
-        DepositRequest,
-        OwnedNote,
-        TransferOutput,
-        TransferRequest,
+    scenario::{
+        COMPLIANCE_UPGRADE_REFUSES_OLD_TRANSFER as SCENARIO,
+        MUSDC,
+        Move,
     },
 };
-
-const DEPOSIT: u64 = 40_000_000_000;
-/// Over the 10,000 single-transaction threshold: flagged under v1, blocked under v2.
-const LARGE: u64 = 15_000_000_000;
-const SMALL: u64 = 8_000_000_000;
-const SOURCE_URI: &str =
-    "pocs/private-payment/shielded-pool-compliance/circuits/upgrade/policy.nr";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_policy_upgrade_refuses_a_payment_the_old_policy_let_through() {
@@ -89,75 +64,24 @@ async fn a_policy_upgrade_refuses_a_payment_the_old_policy_let_through() {
         .expect("the v2 build does not panic");
 
     let stage = Stage::open(base_epoch()).await;
-    stage.begin_trace(
-        "A stricter policy refuses a payment the old one allowed",
-        "Alice pays Bob 15,000 mUSDC, which the original policy flags but lets through. The operator then schedules a policy that refuses any single payment over 10,000. Once it takes over, the same payment is refused, and a smaller one still goes through.",
-    )
-    .await;
-    let mut alice = TestWallet::persona(&ALICE);
-    let bob = TestWallet::persona(&BOB);
-    enroll(&stage, &[&alice, &bob]).await;
-    mint_and_approve(&stage.harness, &stage.deployment, DEPLOYER, DEPOSIT).await;
-    let token = stage.token();
-    let v1 = stage
-        .ctx
-        .rpc
-        .effective_policy()
-        .await
-        .expect("effectivePolicy");
+    let mut run = stage.setup(&SCENARIO).await;
+    run.upgrade(Upgrade {
+        verifier: deploy_v2_verifiers(&stage, &v2.root),
+        source_hash: v2.source_hash,
+    });
 
-    // Under v1: deposit, then the large payment lands.
-    let deposit = prove_deposit(
-        &mut alice,
-        &stage.ctx,
-        DepositRequest {
-            token,
-            amount: DEPOSIT,
-        },
-    )
-    .await
-    .expect("deposit proves");
-    submit_deposit(&stage.harness, &stage.deployment, &deposit)
-        .await
-        .expect("deposit lands");
-    let mut leaves = deposit_leaves(&deposit.proof).to_vec();
-
-    let request = pay_bob(&alice, &bob, deposit.note, deposit.output_index, LARGE);
-    let first = prove_transfer(&mut alice, &stage.ctx, request)
-        .await
-        .expect("v1 proves a payment over the threshold");
-    submit_transfer(&stage.harness, &stage.deployment, &first)
-        .await
-        .expect("v1 lets the large payment through");
-    leaves.extend(transfer_leaves(&first.proof));
-    let change = (first.outputs[1], first.output_indices[1]);
-
-    // Governance queues v2 at the earliest epoch the pool accepts.
-    let composite = deploy_v2_verifiers(&stage, &v2.root);
-    let activation = stage.epoch().0 + 3;
-    let receipt =
-        IShieldedPool::new(stage.deployment.pool, stage.harness.provider(DEPLOYER))
-            .setPolicy(
-                composite,
-                b256(v2.source_hash),
-                alloy::primitives::U256::from(activation),
-                SOURCE_URI.into(),
-                keccak256("nargo 1.0.0, bb 6.0.0"),
-            )
-            .send()
-            .await
-            .expect("setPolicy send")
-            .get_receipt()
-            .await
-            .expect("setPolicy receipt");
-    stage.harness.sync_clock().await;
-    stage
-        .harness
-        .trace
-        .pool_call(PoolCall::SetPolicy { activation }, &Ok(receipt))
-        .await;
-
-    stage.harness.warp_to_epoch(activation).await;
+    // Under v1 the large payment lands. After activation a wallet still on v1 proves
+    // it again and the pool refuses it, and a payment under the new limit lands.
+    let mut upgraded = false;
+    for step in SCENARIO.moves {
+        let prover: &dyn Prover = match step {
+            Move::StaleTransfer { .. } => prover(),
+            _ if upgraded => &v2.prover,
+            _ => prover(),
+        };
+        stage.step(&mut run, step, prover).await;
+        upgraded |= matches!(step, Move::SetPolicy { .. });
+    }
     assert_eq!(
         stage
             .ctx
@@ -169,155 +93,26 @@ async fn a_policy_upgrade_refuses_a_payment_the_old_policy_let_through() {
         v2.source_hash
     );
 
-    // A wallet still on v1 proves the same payment; the pool refuses it.
-    let mut stale = restore(&stage, &leaves).await;
-    let pinned = PinnedPolicy {
-        rpc: &stage.ctx.rpc,
-        policy: v1,
+    // A wallet on v2 cannot prove the large payment at all.
+    let large = Move::Transfer {
+        actor: "alice",
+        to: "bob",
+        amount: 15_000 * MUSDC,
     };
-    let request = pay_bob(&stale, &bob, change.0, change.1, LARGE);
-    let old = prove_transfer_on(prover(), &mut stale, &pinned, &stage.ctx, request)
-        .await
-        .expect("the v1 circuit still proves it");
-    let refused = submit_transfer(&stage.harness, &stage.deployment, &old)
-        .await
-        .expect_err("the pool refuses a v1 proof once v2 is in force");
-    assert_reverts_with::<IShieldedPool::WrongPolicySourceHash>(&refused);
-
-    // A wallet on v2 cannot prove it. Every build advances the wallet's mirror before
-    // proving, so each attempt starts from a fresh copy of Alice's wallet.
-    let mut blocked = restore(&stage, &leaves).await;
-    let request = pay_bob(&blocked, &bob, change.0, change.1, LARGE);
-    let attempt = prove_transfer_on(
-        &v2.prover,
-        &mut blocked,
-        &stage.ctx.rpc,
-        &stage.ctx,
-        request,
-    )
-    .await;
-    match attempt {
-        Err(wallet::Error::Prover(e)) => assert!(
-            format!("{e:?}")
-                .contains("single transaction over the threshold"),
-            "v2 fails for another reason: {e:?}"
-        ),
-        other => panic!("v2 must refuse to prove, got {:?}", other.err()),
-    }
-
-    // A payment under the new limit lands and activates v2.
-    let mut alice = restore(&stage, &leaves).await;
-    let request = pay_bob(&alice, &bob, change.0, change.1, SMALL);
-    let small =
-        prove_transfer_on(&v2.prover, &mut alice, &stage.ctx.rpc, &stage.ctx, request)
-            .await
-            .expect("v2 proves a payment under the threshold");
-    submit_transfer(&stage.harness, &stage.deployment, &small)
-        .await
-        .expect("v2 lets the small payment through");
-    assert_eq!(alice.wallet.current_state(), Some([SMALL]));
-
-    stage.harness.trace.finish().await;
-}
-
-/// Alice pays Bob `amount` from one note and keeps the rest as change.
-fn pay_bob(
-    alice: &TestWallet,
-    bob: &TestWallet,
-    note: Note,
-    leaf_index: LeafIndex,
-    amount: u64,
-) -> TransferRequest {
-    TransferRequest {
-        token: note.token,
-        inputs: [
-            OwnedNote { note, leaf_index },
-            OwnedNote {
-                note: Note::zero(note.token, alice.owner),
-                leaf_index: LeafIndex(0),
-            },
-        ],
-        outputs: [
-            TransferOutput {
-                owner: bob.owner,
-                amount,
-                viewing_pubkey: bob.viewing_pubkey.clone(),
-            },
-            TransferOutput {
-                owner: alice.owner,
-                amount: note.amount - amount,
-                viewing_pubkey: alice.viewing_pubkey.clone(),
-            },
-        ],
-    }
-}
-
-/// Alice's wallet rebuilt from chain data: the attested cohort and every pool leaf.
-/// The new epoch restarts her compliance chain at `seq 0`, so no note carries over.
-async fn restore(stage: &Stage, leaves: &[Bytes32]) -> TestWallet {
-    let wallet = TestWallet::persona(&ALICE);
-    wallet.observe_attestations(
-        &attestation_leaves(&stage.harness, &stage.deployment).await,
+    let Prepared::Prove(request) = run.prepare(&large).expect("the payment prepares")
+    else {
+        panic!("a transfer proves");
+    };
+    let refused = v2
+        .prover
+        .prove(request)
+        .expect_err("v2 must refuse to prove");
+    assert!(
+        format!("{refused:?}").contains("single transaction over the threshold"),
+        "v2 fails for another reason: {refused:?}"
     );
-    wallet.observe_commitments(leaves);
-    wallet
-}
 
-async fn prove_transfer_on(
-    prover: &impl Prover,
-    subject: &mut TestWallet,
-    chain: &impl ChainReader,
-    ctx: &Ctx,
-    request: TransferRequest,
-) -> Result<ProvedTransfer, wallet::Error> {
-    let built = subject
-        .wallet
-        .build_transfer(chain, &ctx.clock, &ctx.audit, &ctx.rpc, request)
-        .await?;
-    Ok(ProvedTransfer {
-        actor: subject.persona,
-        proof: prover.prove(&built.request)?,
-        payload: built.payload,
-        outputs: built.outputs,
-        output_indices: built.output_indices,
-    })
-}
-
-/// The chain as a wallet that has not picked up the upgrade sees it.
-struct PinnedPolicy<'a> {
-    rpc: &'a EthereumRpc<alloy::providers::DynProvider>,
-    policy: PolicyPair,
-}
-
-impl ChainReader for PinnedPolicy<'_> {
-    fn current_epoch(&self) -> impl Future<Output = Result<Epoch, ChainError>> + Send {
-        self.rpc.current_epoch()
-    }
-    fn commitment_root(
-        &self,
-    ) -> impl Future<Output = Result<Bytes32, ChainError>> + Send {
-        self.rpc.commitment_root()
-    }
-    fn is_known_commitment_root(
-        &self,
-        root: Bytes32,
-    ) -> impl Future<Output = Result<bool, ChainError>> + Send {
-        self.rpc.is_known_commitment_root(root)
-    }
-    fn registry_values(
-        &self,
-    ) -> impl Future<Output = Result<RegistrySnapshot, ChainError>> + Send {
-        self.rpc.registry_values()
-    }
-    async fn effective_policy(&self) -> Result<PolicyPair, ChainError> {
-        Ok(self.policy)
-    }
-    fn is_nullifier_spent(
-        &self,
-        nullifier: Bytes32,
-    ) -> impl Future<Output = Result<bool, ChainError>> + Send {
-        self.rpc.is_nullifier_spent(nullifier)
-    }
+    finish(run);
 }
 
 struct PolicyV2 {

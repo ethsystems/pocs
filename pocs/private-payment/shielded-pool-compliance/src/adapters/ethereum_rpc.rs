@@ -265,9 +265,9 @@ fn classify_registry_apply_error(error: ApplyError<MerkleError>) -> Option<Chain
         ApplyError::Halted { error, .. } | ApplyError::Poisoned { error, .. } => {
             Some(ChainError::ReplayInconsistent(error))
         }
-        ApplyError::NotActive { status } => {
-            Some(ChainError::ReplayInconsistent(engine_not_active_error(status)))
-        }
+        ApplyError::NotActive { status } => Some(ChainError::ReplayInconsistent(
+            engine_not_active_error(status),
+        )),
         _ => None,
     }
 }
@@ -828,13 +828,19 @@ impl<P: Provider + Clone + Send + Sync + 'static> EthereumRpc<P> {
     /// refetch from block 0; a second failure is a plain RPC error.
     async fn sync_registry(&self) -> Result<(), ChainError> {
         let cursor = {
-            let engine = self.registry_engine.lock().expect("registry engine lock poisoned");
+            let engine = self
+                .registry_engine
+                .lock()
+                .expect("registry engine lock poisoned");
             engine.cursor()
         };
         let batch = self.fetch_registry_batch(cursor).await?;
 
         let result = {
-            let mut engine = self.registry_engine.lock().expect("registry engine lock poisoned");
+            let mut engine = self
+                .registry_engine
+                .lock()
+                .expect("registry engine lock poisoned");
             engine.apply_batch(&batch)
         };
 
@@ -846,11 +852,17 @@ impl<P: Provider + Clone + Send + Sync + 'static> EthereumRpc<P> {
         }
 
         {
-            let mut engine = self.registry_engine.lock().expect("registry engine lock poisoned");
+            let mut engine = self
+                .registry_engine
+                .lock()
+                .expect("registry engine lock poisoned");
             engine.reset(RegistryFold::default());
         }
         let batch = self.fetch_registry_batch(None).await?;
-        let mut engine = self.registry_engine.lock().expect("registry engine lock poisoned");
+        let mut engine = self
+            .registry_engine
+            .lock()
+            .expect("registry engine lock poisoned");
         engine
             .apply_batch(&batch)
             .map(|_| ())
@@ -869,9 +881,13 @@ impl<P: Provider + Clone + Send + Sync + 'static> AttestationSource for Ethereum
         let subject = bytes32_to_b256(owner_pubkey.as_bytes32())?;
         self.sync_registry().await?;
 
-        let engine = self.registry_engine.lock().expect("registry engine lock poisoned");
+        let engine = self
+            .registry_engine
+            .lock()
+            .expect("registry engine lock poisoned");
         let fold = engine.fold();
-        let Some((leaf_index, ev)) = latest_attestation_for_subject(&fold.attestations, subject)
+        let Some((leaf_index, ev)) =
+            latest_attestation_for_subject(&fold.attestations, subject)
         else {
             return Ok(None);
         };
@@ -977,7 +993,7 @@ mod tests {
 
     #[test]
     fn bytes32_to_u256_rejects_a_value_at_the_modulus() {
-        let modulus_bytes: [u8; 32] = crate::BN254_MODULUS
+        let modulus_bytes: [u8; 32] = shielded_pool_compliance_core::BN254_MODULUS
             .to_bytes_be()
             .try_into()
             .expect("32 bytes");
@@ -990,7 +1006,7 @@ mod tests {
 
     #[test]
     fn bytes32_to_u256_does_not_silently_reduce_a_value_above_the_modulus() {
-        let mut above = crate::BN254_MODULUS.to_bytes_be();
+        let mut above = shielded_pool_compliance_core::BN254_MODULUS.to_bytes_be();
         *above.last_mut().unwrap() += 1;
         let bytes = Bytes32::from(<[u8; 32]>::try_from(above).unwrap());
         assert!(bytes32_to_u256(bytes).is_err());
@@ -1167,31 +1183,52 @@ mod tests {
         // must come from the folded chain-order sequence, not from the input order and
         // not from a per-subject count.
         let entries = vec![
-            (1, 1, RegistryEvent::AttestationAdded(attestation_added(0xbb, 7))),
-            (2, 0, RegistryEvent::AttestationAdded(attestation_added(0xaa, 9))),
-            (1, 0, RegistryEvent::AttestationAdded(attestation_added(0xaa, 5))),
+            (
+                1,
+                1,
+                RegistryEvent::AttestationAdded(attestation_added(0xbb, 7)),
+            ),
+            (
+                2,
+                0,
+                RegistryEvent::AttestationAdded(attestation_added(0xaa, 9)),
+            ),
+            (
+                1,
+                0,
+                RegistryEvent::AttestationAdded(attestation_added(0xaa, 5)),
+            ),
         ];
         let engine = fold_registry_events(entries).expect("events apply cleanly");
         let attestations = &engine.fold().attestations;
 
-        let (index, ev) = latest_attestation_for_subject(attestations, B256::from([0xaa; 32]))
-            .expect("subject is attested");
+        let (index, ev) =
+            latest_attestation_for_subject(attestations, B256::from([0xaa; 32]))
+                .expect("subject is attested");
         assert_eq!(index, LeafIndex(2));
         assert_eq!(ev.generation, 9);
 
-        let (index, ev) = latest_attestation_for_subject(attestations, B256::from([0xbb; 32]))
-            .expect("subject is attested");
+        let (index, ev) =
+            latest_attestation_for_subject(attestations, B256::from([0xbb; 32]))
+                .expect("subject is attested");
         assert_eq!(index, LeafIndex(1));
         assert_eq!(ev.generation, 7);
     }
 
     #[test]
     fn an_unattested_subject_has_no_attestation() {
-        let entries = vec![(1, 0, RegistryEvent::AttestationAdded(attestation_added(0xaa, 1)))];
+        let entries = vec![(
+            1,
+            0,
+            RegistryEvent::AttestationAdded(attestation_added(0xaa, 1)),
+        )];
         let engine = fold_registry_events(entries).expect("events apply cleanly");
         assert!(
-            latest_attestation_for_subject(&engine.fold().attestations, B256::from([0xcc; 32]))
-                .is_none()
+            latest_attestation_for_subject(
+                &engine.fold().attestations,
+                B256::from([0xcc; 32])
+            )
+            .is_none()
         );
     }
 

@@ -530,6 +530,7 @@ async fn main() -> Result<(), TestnetError> {
         alice_meta.pk_x(),
         B256::ZERO,
         B256::ZERO,
+        &mut rng,
     );
     // Create Bob's note
     let bob_note = Note::new(
@@ -539,6 +540,7 @@ async fn main() -> Result<(), TestnetError> {
         bob_meta.pk_x(),
         B256::ZERO,
         B256::ZERO,
+        &mut rng,
     );
 
     info!(
@@ -625,7 +627,10 @@ async fn main() -> Result<(), TestnetError> {
 
             let tee = MockTeeRuntime::new(tee_signer.as_ref().unwrap().address());
             let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-            let (server_handle, bound_addr) = start_server(coordinator, &tee, addr).await?;
+            let tls_key = rcgen::KeyPair::generate()
+                .map_err(|e| tee_swap::server::ServerError::Cert(e.to_string()))?;
+            let (server_handle, bound_addr) =
+                start_server(coordinator, &tee, addr, tls_key).await?;
             let base_url = format!("https://127.0.0.1:{}", bound_addr.port());
             let client = build_ra_tls_client(true);
             info!("  Coordinator:  {base_url} (local)");
@@ -668,6 +673,7 @@ async fn main() -> Result<(), TestnetError> {
         &alice_note,
         &proof_alice,
         root_alice,
+        &mut rng,
     );
 
     let proof_bob = bob_indexer
@@ -686,6 +692,7 @@ async fn main() -> Result<(), TestnetError> {
         &bob_note,
         &proof_bob,
         root_bob,
+        &mut rng,
     );
 
     let prover = BBProver::new(project_root().join("circuits"));
@@ -835,6 +842,7 @@ async fn main() -> Result<(), TestnetError> {
         PartyRole::A,
         &locked_proof_bob,
         locked_root_bob,
+        &mut rng,
     );
 
     // Bob (role B) claims Alice's note on Alice's chain
@@ -846,6 +854,7 @@ async fn main() -> Result<(), TestnetError> {
         PartyRole::B,
         &locked_proof_alice,
         locked_root_alice,
+        &mut rng,
     );
 
     let (claim_proof_alice, claim_proof_bob) = tokio::try_join!(

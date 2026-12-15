@@ -1,0 +1,32 @@
+[package]
+name = "shielded-pool-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+alloy-primitives = { version = "1.1", default-features = false, features = ["std", "serde"] }
+alloy-sol-types = { version = "1.1", default-features = false, features = ["std"] }
+ark-bn254 = "0.4"
+ark-ff = "0.4.2"
+k256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh"] }
+light-poseidon = "0.2"
+rand = { version = "0.10", default-features = false, features = ["chacha"] }
+sealring = { version = "0.3.0", default-features = false, features = ["k256"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+trace-recorder = { path = "../../../../crates/trace-recorder" }
+wasm-bindgen = { version = "0.2", optional = true }
+zk-kit-lean-imt = "0.1.1"
+
+[dev-dependencies]
+rand = "0.10"
+
+[features]
+# The wasm runner's exports.
+wasm = ["dep:wasm-bindgen"]
+

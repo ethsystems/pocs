@@ -191,7 +191,9 @@ mod tests {
 
     async fn test_cert_der() -> Vec<u8> {
         let tee = MockTeeRuntime::new(Address::repeat_byte(0x42));
-        let ra_cert = generate_ra_tls_cert(&tee).await.unwrap();
+        let ra_cert = generate_ra_tls_cert(&tee, rcgen::KeyPair::generate().unwrap())
+            .await
+            .unwrap();
         ra_cert.cert_der
     }
 

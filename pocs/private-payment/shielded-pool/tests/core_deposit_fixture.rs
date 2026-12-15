@@ -1,5 +1,12 @@
-use alloy::primitives::{Address, B256, U256};
-use private_payment_shielded_pool::domain::{keys::OwnerPubkey, note::Note};
+use alloy::primitives::{
+    Address,
+    B256,
+    U256,
+};
+use private_payment_shielded_pool::domain::{
+    keys::OwnerPubkey,
+    note::Note,
+};
 
 #[path = "core_deposit/proof_checks.rs"]
 mod proof_checks;

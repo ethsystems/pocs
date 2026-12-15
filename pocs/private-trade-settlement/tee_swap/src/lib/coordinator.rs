@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use alloy::primitives::B256;
 use tokio::sync::Mutex;
 
-use crate::crypto::poseidon::{bind_enc, bind_meta, bind_r, bind_swap, commitment_hash, swap_id_hash};
+use tee_swap_core::tee::{Mismatch, verify_swap};
+
+use crate::crypto::poseidon::commitment_hash;
 use crate::domain::swap::{PartySubmission, SwapAnnouncement};
 use crate::ports::chain::{ChainError, ChainPort};
 use crate::ports::store::{StoreError, SwapStore};
@@ -12,33 +14,8 @@ use crate::ports::{SwapLockData, TxReceipt};
 /// Error type for coordinator verification failures.
 #[derive(Debug, thiserror::Error)]
 pub enum CoordinatorError {
-    #[error("swap_id mismatch: submissions reference different swaps")]
-    SwapIdMismatch,
-
-    #[error("nonce mismatch between submissions")]
-    NonceMismatch,
-
-    #[error("commitment mismatch for {party}: recomputed {recomputed}, on-chain {on_chain}")]
-    CommitmentMismatch {
-        party: &'static str,
-        recomputed: B256,
-        on_chain: B256,
-    },
-
-    #[error("binding commitment mismatch for {party}: {binding} check failed")]
-    BindingMismatch {
-        party: &'static str,
-        binding: &'static str,
-    },
-
-    #[error("swap_id does not match recomputed value from note details")]
-    SwapIdRecomputationFailed,
-
-    #[error("timeout mismatch between notes: a={timeout_a}, b={timeout_b}")]
-    TimeoutMismatch { timeout_a: B256, timeout_b: B256 },
-
-    #[error("timeout mismatch: note timeout {note} does not match on-chain lock {on_chain}")]
-    TimeoutLockMismatch { note: B256, on_chain: B256 },
+    #[error(transparent)]
+    Mismatch(#[from] Mismatch),
 
     #[error("missing lock data for pending submission")]
     MissingLockData,
@@ -207,200 +184,6 @@ impl<C: ChainPort, S: SwapStore> SwapCoordinator<C, S> {
     }
 }
 
-/// Pure hash-only verification of two swap submissions against on-chain lock data.
-///
-/// Implements SPEC §Phase 2 — the TEE's verification logic. No elliptic curve
-/// operations; only Poseidon hash comparisons.
-///
-/// The two submissions may arrive in either order (A first or B first).
-/// Role determination is performed internally by trying both orderings
-/// when recomputing the swap_id.
-pub fn verify_swap(
-    sub_1: &PartySubmission,
-    sub_2: &PartySubmission,
-    lock_1: &SwapLockData,
-    lock_2: &SwapLockData,
-) -> Result<SwapAnnouncement, CoordinatorError> {
-    // ── Step 1: Swap ID and nonce agreement ──
-    if sub_1.swap_id != sub_2.swap_id {
-        return Err(CoordinatorError::SwapIdMismatch);
-    }
-    if sub_1.nonce != sub_2.nonce {
-        return Err(CoordinatorError::NonceMismatch);
-    }
-
-    let swap_id = sub_1.swap_id;
-    let nonce = sub_1.nonce;
-
-    // ── Step 2: Determine roles (A vs B) via swap_id recomputation ──
-    // The swap_id_hash is order-dependent. Try (sub_1=A, sub_2=B) first.
-    // pk_meta is derived from fallback_owner (each party sets fallback_owner = own_pk_meta.x).
-    let timeout = sub_1.note_details.timeout;
-
-    let (sub_a, sub_b, lock_a, lock_b) = determine_roles(
-        sub_1, sub_2, lock_1, lock_2, timeout, nonce, swap_id,
-    )?;
-
-    // ── Step 3: Commitment correctness ──
-    verify_commitment(sub_a, lock_a, "A")?;
-    verify_commitment(sub_b, lock_b, "B")?;
-
-    // ── Step 4: Binding commitment openings (4 checks per party) ──
-    let pk_meta_a = sub_a.note_details.fallback_owner;
-    let pk_meta_b = sub_b.note_details.fallback_owner;
-
-    verify_bindings(sub_a, lock_a, swap_id, pk_meta_b, "A")?;
-    verify_bindings(sub_b, lock_b, swap_id, pk_meta_a, "B")?;
-
-    // ── Step 5: Timeout consistency ──
-    if sub_a.note_details.timeout != sub_b.note_details.timeout {
-        return Err(CoordinatorError::TimeoutMismatch {
-            timeout_a: sub_a.note_details.timeout,
-            timeout_b: sub_b.note_details.timeout,
-        });
-    }
-    if lock_a.timeout != sub_a.note_details.timeout {
-        return Err(CoordinatorError::TimeoutLockMismatch {
-            note: sub_a.note_details.timeout,
-            on_chain: lock_a.timeout,
-        });
-    }
-    if lock_b.timeout != sub_b.note_details.timeout {
-        return Err(CoordinatorError::TimeoutLockMismatch {
-            note: sub_b.note_details.timeout,
-            on_chain: lock_b.timeout,
-        });
-    }
-
-    // ── Step 6: Construct announcement ──
-    Ok(SwapAnnouncement {
-        swap_id,
-        ephemeral_key_a: sub_a.ephemeral_pubkey,
-        ephemeral_key_b: sub_b.ephemeral_pubkey,
-        encrypted_salt_a: sub_a.encrypted_salt,
-        encrypted_salt_b: sub_b.encrypted_salt,
-    })
-}
-
-/// Determine which submission is Party A and which is Party B by recomputing
-/// the swap_id from note details in both orderings.
-fn determine_roles<'a>(
-    sub_1: &'a PartySubmission,
-    sub_2: &'a PartySubmission,
-    lock_1: &'a SwapLockData,
-    lock_2: &'a SwapLockData,
-    timeout: B256,
-    nonce: B256,
-    expected_swap_id: B256,
-) -> Result<
-    (
-        &'a PartySubmission,
-        &'a PartySubmission,
-        &'a SwapLockData,
-        &'a SwapLockData,
-    ),
-    CoordinatorError,
-> {
-    // Try ordering: sub_1 = A, sub_2 = B
-    let try_1_as_a = swap_id_hash(
-        sub_1.note_details.value,
-        sub_1.note_details.asset_id,
-        sub_1.note_details.chain_id,
-        sub_2.note_details.value,
-        sub_2.note_details.asset_id,
-        sub_2.note_details.chain_id,
-        timeout,
-        sub_1.note_details.fallback_owner,
-        sub_2.note_details.fallback_owner,
-        nonce,
-    );
-
-    if try_1_as_a == expected_swap_id {
-        return Ok((sub_1, sub_2, lock_1, lock_2));
-    }
-
-    // Try ordering: sub_2 = A, sub_1 = B
-    let try_2_as_a = swap_id_hash(
-        sub_2.note_details.value,
-        sub_2.note_details.asset_id,
-        sub_2.note_details.chain_id,
-        sub_1.note_details.value,
-        sub_1.note_details.asset_id,
-        sub_1.note_details.chain_id,
-        timeout,
-        sub_2.note_details.fallback_owner,
-        sub_1.note_details.fallback_owner,
-        nonce,
-    );
-
-    if try_2_as_a == expected_swap_id {
-        return Ok((sub_2, sub_1, lock_2, lock_1));
-    }
-
-    Err(CoordinatorError::SwapIdRecomputationFailed)
-}
-
-/// Verify that recomputed commitment from note details matches on-chain lock data.
-fn verify_commitment(
-    sub: &PartySubmission,
-    lock: &SwapLockData,
-    party: &'static str,
-) -> Result<(), CoordinatorError> {
-    let recomputed = commitment_hash(&sub.note_details);
-    if recomputed != lock.commitment {
-        return Err(CoordinatorError::CommitmentMismatch {
-            party,
-            recomputed,
-            on_chain: lock.commitment,
-        });
-    }
-    Ok(())
-}
-
-/// Verify the 4 binding commitments for a party's submission against on-chain lock data.
-///
-/// - h_swap: binds deposit to this specific swap
-/// - h_r: binds to the ephemeral public key R
-/// - h_meta: binds to the counterparty's meta public key
-/// - h_enc: binds to the encrypted salt
-fn verify_bindings(
-    sub: &PartySubmission,
-    lock: &SwapLockData,
-    swap_id: B256,
-    counterparty_pk_meta: B256,
-    party: &'static str,
-) -> Result<(), CoordinatorError> {
-    if bind_swap(swap_id, sub.note_details.salt) != lock.h_swap {
-        return Err(CoordinatorError::BindingMismatch {
-            party,
-            binding: "h_swap",
-        });
-    }
-
-    if bind_r(sub.ephemeral_pubkey) != lock.h_r {
-        return Err(CoordinatorError::BindingMismatch {
-            party,
-            binding: "h_r",
-        });
-    }
-
-    if bind_meta(counterparty_pk_meta, sub.note_details.salt) != lock.h_meta {
-        return Err(CoordinatorError::BindingMismatch {
-            party,
-            binding: "h_meta",
-        });
-    }
-
-    if bind_enc(sub.encrypted_salt) != lock.h_enc {
-        return Err(CoordinatorError::BindingMismatch {
-            party,
-            binding: "h_enc",
-        });
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,6 +229,7 @@ mod tests {
             let note_a = Note::new(
                 terms.chain_id_a, terms.value_a, terms.asset_id_a,
                 meta_a.pk_x(), B256::ZERO, B256::ZERO,
+                &mut rng,
             );
             let leaf_idx_a = tree_a.len() as u64;
             tree_a.insert_commitment(&note_a.commitment());
@@ -455,6 +239,7 @@ mod tests {
             let lock_a = prepare_lock(
                 &terms, &meta_a, &meta_b.pk.into(),
                 &note_a, &proof_a, root_a,
+                &mut rng,
             );
 
             // Fund and lock Party B
@@ -462,6 +247,7 @@ mod tests {
             let note_b = Note::new(
                 terms.chain_id_b, terms.value_b, terms.asset_id_b,
                 meta_b.pk_x(), B256::ZERO, B256::ZERO,
+                &mut rng,
             );
             let leaf_idx_b = tree_b.len() as u64;
             tree_b.insert_commitment(&note_b.commitment());
@@ -471,6 +257,7 @@ mod tests {
             let lock_b = prepare_lock(
                 &terms, &meta_b, &meta_a.pk.into(),
                 &note_b, &proof_b, root_b,
+                &mut rng,
             );
 
             // Build lock data from witness (simulating on-chain SwapNoteLocked events)
@@ -546,7 +333,7 @@ mod tests {
         sub_b_bad.swap_id = B256::repeat_byte(0xDE);
 
         let result = verify_swap(&f.sub_a, &sub_b_bad, &f.lock_data_a, &f.lock_data_b);
-        assert!(matches!(result, Err(CoordinatorError::SwapIdMismatch)));
+        assert!(matches!(result, Err(Mismatch::SwapIdMismatch)));
     }
 
     #[test]
@@ -556,7 +343,7 @@ mod tests {
         sub_b_bad.nonce = B256::repeat_byte(0xDE);
 
         let result = verify_swap(&f.sub_a, &sub_b_bad, &f.lock_data_a, &f.lock_data_b);
-        assert!(matches!(result, Err(CoordinatorError::NonceMismatch)));
+        assert!(matches!(result, Err(Mismatch::NonceMismatch)));
     }
 
     #[test]
@@ -579,7 +366,7 @@ mod tests {
         let result = verify_swap(&f.sub_a, &f.sub_b, &lock_a_bad, &f.lock_data_b);
         assert!(matches!(
             result,
-            Err(CoordinatorError::BindingMismatch { party: "A", binding: "h_swap" })
+            Err(Mismatch::BindingMismatch { party: "A", binding: "h_swap" })
         ));
     }
 
@@ -592,7 +379,7 @@ mod tests {
         let result = verify_swap(&f.sub_a, &f.sub_b, &lock_a_bad, &f.lock_data_b);
         assert!(matches!(
             result,
-            Err(CoordinatorError::BindingMismatch { party: "A", binding: "h_r" })
+            Err(Mismatch::BindingMismatch { party: "A", binding: "h_r" })
         ));
     }
 
@@ -605,7 +392,7 @@ mod tests {
         let result = verify_swap(&f.sub_a, &f.sub_b, &f.lock_data_a, &lock_b_bad);
         assert!(matches!(
             result,
-            Err(CoordinatorError::BindingMismatch { party: "B", binding: "h_meta" })
+            Err(Mismatch::BindingMismatch { party: "B", binding: "h_meta" })
         ));
     }
 
@@ -618,7 +405,7 @@ mod tests {
         let result = verify_swap(&f.sub_a, &f.sub_b, &lock_a_bad, &f.lock_data_b);
         assert!(matches!(
             result,
-            Err(CoordinatorError::BindingMismatch { party: "A", binding: "h_enc" })
+            Err(Mismatch::BindingMismatch { party: "A", binding: "h_enc" })
         ));
     }
 
@@ -637,7 +424,7 @@ mod tests {
         let result = verify_swap(&sub_a_bad, &f.sub_b, &lock_a_fixed, &f.lock_data_b);
         assert!(matches!(
             result,
-            Err(CoordinatorError::SwapIdRecomputationFailed)
+            Err(Mismatch::SwapIdRecomputationFailed)
         ));
     }
 
@@ -650,7 +437,7 @@ mod tests {
         let result = verify_swap(&f.sub_a, &f.sub_b, &lock_a_bad, &f.lock_data_b);
         assert!(matches!(
             result,
-            Err(CoordinatorError::TimeoutLockMismatch { .. })
+            Err(Mismatch::TimeoutLockMismatch { .. })
         ));
     }
 

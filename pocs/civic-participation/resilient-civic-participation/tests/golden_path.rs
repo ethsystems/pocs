@@ -11,6 +11,8 @@ mod trace;
 use petition::Stage;
 use trace::{
     ALL_TERMS,
+    ChapterCopy,
+    OPEN_AND_SIGN,
     RESOLVER_COPY,
     Scenario,
 };
@@ -24,6 +26,15 @@ async fn golden_path_anvil_real() {
         summary: "Six enrolled people sign a petition that counts two classes, 826 and 840, against a target of three signatures each. A relayer posts the six signatures in one transaction, and after the dispute window a resolver proves that both classes met their targets and collects the 1,000 mUSDC bounty.",
         simplifications: &[RESOLVER_COPY],
         terms: ALL_TERMS,
+        chapters: &[
+            OPEN_AND_SIGN,
+            ChapterCopy {
+                id: "post-and-settle",
+                title: "Post and settle",
+                preview: "The relayer puts all six signatures on the chain in one transaction, and after the dispute window the resolver settles the result.",
+                recap: "Anyone can count three signatures in each class, and no one can tell which person made which; the credential issuer can tell only that everyone it enrolled signed. Both classes reached their targets, so the petition succeeded and the resolver received the 1,000 mUSDC bounty.",
+            },
+        ],
     };
     let mut stage = Stage::open(scenario, [3, 3]).await;
     stage.sign_all().await;

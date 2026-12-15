@@ -148,7 +148,7 @@ async fn a_lapsed_attestation_closes_every_gated_path_and_leaves_the_blocked_exi
                 inputs: [
                     spend,
                     OwnedNote {
-                        note: Note::zero(token, alice_owner),
+                        note: Note::zero(token, alice_owner, &mut rand::rng()),
                         leaf_index: LeafIndex(0),
                     },
                 ],

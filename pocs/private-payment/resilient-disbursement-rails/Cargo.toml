@@ -7,7 +7,12 @@ edition = "2024"
 [lib]
 path = "src/lib.rs"
 
+[workspace]
+members = ["core"]
+
 [dependencies]
+resilient-disbursement-rails-core = { path = "core" }
+
 # Crypto
 ark-bn254 = "0.5"
 ark-ec = { version = "0.5", features = ["parallel"] }
@@ -56,6 +61,7 @@ alloy = { version = "1", features = [
 tokio-test = "0.4"
 tempfile = "3"
 trace-recorder = { path = "../../../crates/trace-recorder" }
+flate2 = "1"
 
 [features]
 # Records the traced scenarios as `traces/<scenario>.jsonl`.
@@ -64,3 +70,12 @@ trace = []
 [[example]]
 name = "bench_proving"
 path = "examples/bench_proving.rs"
+
+# The wasm build of the core: `cargo build -p resilient-disbursement-rails-core
+# --target wasm32-unknown-unknown --profile wasm --features wasm`.
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

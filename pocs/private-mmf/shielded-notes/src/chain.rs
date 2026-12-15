@@ -1,12 +1,10 @@
 //! The chain adapter: bindings to the pool, the registry and the fund token,
-//! a snapshot of what the actors read from chain (`ChainView`), and submission
-//! of proved operations.
-
-use std::collections::HashSet;
+//! the RPC reads behind a `ChainView` and a `PoolEnv`, and submission of
+//! proved operations. The view, the environment and the calldata are the
+//! core's (`shielded_notes_core::chain`).
 
 use alloy::{
     primitives::{
-        Address as AlloyAddress,
         B256,
         Bytes as AlloyBytes,
         U256,
@@ -23,12 +21,29 @@ use alloy::{
     sol_types::SolEvent,
 };
 use ark_bn254::Fr;
+pub use shielded_notes_core::chain::{
+    ATTESTATION_PART,
+    AttestationBatch,
+    AttestationRecord,
+    ChainView,
+    Deployment,
+    Logged,
+    NoteRecord,
+    Outflow,
+    PoolEnv,
+    PoolTotals,
+    SpendRecord,
+    b256,
+    fr_of_b256,
+    fr_of_u256,
+    to_address,
+    to_alloy,
+    u256,
+};
 
 use crate::{
     domain::{
-        feed::FEED_FIELDS,
         grumpkin::Point,
-        tree::LeanTree,
         witness::{
             DepositWitness,
             TransferWitness,
@@ -37,11 +52,7 @@ use crate::{
     },
     error::ChainError,
     ports::prover::CircuitProof,
-    poseidon::fr_to_be_bytes,
-    types::{
-        Address,
-        Bytes32,
-    },
+    types::Bytes32,
 };
 
 // A hand-written subset of the pool's and the registry's ABI, with only what the
@@ -189,14 +200,6 @@ sol! {
 /// second, redundant estimation.
 const SUBMIT_GAS_LIMIT: u64 = 12_000_000;
 
-/// The owners one `addAttestations` call carries: exactly the registry's
-/// minimum batch. An owner costs from about 0.35M to about 0.8M gas, depending
-/// on where its leaf falls in the tree, since LeanIMT hashes at every level
-/// where the leaf's index has a 1 bit; 16 owners stay under EIP-7825's
-/// per-transaction cap of 2^24 gas even at the tree's last leaves (about
-/// 12.8M), where 32 would not.
-pub const ATTESTATION_PART: usize = 16;
-
 /// EIP-7825's per-transaction gas cap.
 const MAX_TRANSACTION_GAS: u64 = 1 << 24;
 
@@ -204,402 +207,69 @@ const MAX_TRANSACTION_GAS: u64 = 1 << 24;
 /// tree between estimate and inclusion.
 const GAS_MARGIN_PERCENT: u64 = 20;
 
-/// An attestation batch as the transfer agent builds it
-/// (`TransferAgent::attestation_batch`): owner values the cap check admitted,
-/// with the period's renewals and padding, shuffled, in parts of exactly
-/// `ATTESTATION_PART`, under the period's uniform expiry. Only the crate
-/// builds one, so `add_attestations` cannot attest a list that skipped those
-/// rules.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttestationBatch {
-    parts: Vec<Vec<Fr>>,
-    expires_at: u64,
-    generation: u64,
-}
-
-impl AttestationBatch {
-    pub(crate) fn new(parts: Vec<Vec<Fr>>, expires_at: u64, generation: u64) -> Self {
-        debug_assert!(parts.iter().all(|p| p.len() == ATTESTATION_PART));
-        Self {
-            parts,
-            expires_at,
-            generation,
-        }
-    }
-
-    /// One `addAttestations` call each.
-    pub fn parts(&self) -> &[Vec<Fr>] {
-        &self.parts
-    }
-
-    pub fn owners(&self) -> impl Iterator<Item = &Fr> {
-        self.parts.iter().flatten()
-    }
-
-    pub fn expires_at(&self) -> u64 {
-        self.expires_at
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    /// Nothing was due: no transaction to send.
-    pub fn is_empty(&self) -> bool {
-        self.parts.is_empty()
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct Deployment {
-    pub pool: AlloyAddress,
-    pub registry: AlloyAddress,
-    pub token: AlloyAddress,
-    pub chain_id: u64,
-}
-
-// ========== Conversions ==========
-
-pub fn to_address(a: AlloyAddress) -> Address {
-    Address::from(a.into_array())
-}
-
-pub fn to_alloy(a: Address) -> AlloyAddress {
-    AlloyAddress::from_slice(a.as_ref())
-}
-
-pub fn b256(f: Fr) -> B256 {
-    B256::from(fr_to_be_bytes(&f))
-}
-
-pub fn u256(f: Fr) -> U256 {
-    U256::from_be_bytes(fr_to_be_bytes(&f))
-}
-
-/// A field element read from the chain. The pool canonicalizes its own public
-/// inputs, but values such as attested owners come from other parties.
-pub fn fr_of_b256(b: B256) -> Result<Fr, ChainError> {
-    Fr::try_from(Bytes32::from(b.0)).map_err(|_| ChainError::NonCanonical(b))
-}
-
-pub fn fr_of_u256(u: U256) -> Result<Fr, ChainError> {
-    fr_of_b256(B256::from(u.to_be_bytes::<32>()))
-}
-
-fn point_of(r: &[U256; 2]) -> Result<Point, ChainError> {
-    Ok(Point::new(fr_of_u256(r[0])?, fr_of_u256(r[1])?))
-}
-
 // ========== Reading ==========
 
-/// The values every proof is built against, read fresh before each operation.
-#[derive(Debug, Clone, Copy)]
-pub struct PoolEnv {
-    pub chain_id: u64,
-    pub pool: Address,
-    pub token: Address,
-    pub register_key: Point,
-    pub claim_key_hash: Fr,
-    pub min_accepted_generation: u64,
-    pub epoch: u64,
-    pub timestamp: u64,
-}
-
-impl PoolEnv {
-    /// A plan expiry at a midnight UTC, as the SPEC recommends: the end of the
-    /// next epoch, so a signature stays usable today and tomorrow, generous
-    /// for an MPC approval in tests.
-    pub fn expiry(&self) -> u64 {
-        (self.epoch + 2) * crate::EPOCH_SECONDS
-    }
-
-    pub async fn fetch(
-        provider: &DynProvider,
-        d: &Deployment,
-    ) -> Result<Self, ChainError> {
-        let pool = IShieldedPool::new(d.pool, provider.clone());
-        let registry = IAttestationRegistry::new(d.registry, provider.clone());
-        let block = provider
-            .get_block(alloy::eips::BlockId::latest())
+/// The pool's environment now: the deployment's constants, the register key
+/// and generation floor in force, and the latest block's epoch.
+pub async fn pool_env(
+    provider: &DynProvider,
+    d: &Deployment,
+) -> Result<PoolEnv, ChainError> {
+    let pool = IShieldedPool::new(d.pool, provider.clone());
+    let registry = IAttestationRegistry::new(d.registry, provider.clone());
+    let block = provider
+        .get_block(alloy::eips::BlockId::latest())
+        .await?
+        .ok_or(ChainError::NoLatestBlock)?;
+    let x = pool.registerKeyX().call().await?;
+    let y = pool.registerKeyY().call().await?;
+    Ok(PoolEnv {
+        chain_id: d.chain_id,
+        pool: to_address(d.pool),
+        token: to_address(d.token),
+        register_key: Point::new(fr_of_u256(x)?, fr_of_u256(y)?),
+        claim_key_hash: fr_of_b256(pool.claimKeyHash().call().await?)?,
+        min_accepted_generation: registry
+            .minAcceptedGeneration()
+            .call()
             .await?
-            .ok_or(ChainError::NoLatestBlock)?;
-        let x = pool.registerKeyX().call().await?;
-        let y = pool.registerKeyY().call().await?;
-        Ok(Self {
-            chain_id: d.chain_id,
-            pool: to_address(d.pool),
-            token: to_address(d.token),
-            register_key: Point::new(fr_of_u256(x)?, fr_of_u256(y)?),
-            claim_key_hash: fr_of_b256(pool.claimKeyHash().call().await?)?,
-            min_accepted_generation: registry
-                .minAcceptedGeneration()
-                .call()
-                .await?
-                .to::<u64>(),
-            epoch: block.header.timestamp / crate::EPOCH_SECONDS,
-            timestamp: block.header.timestamp,
-        })
-    }
+            .to::<u64>(),
+        epoch: block.header.timestamp / crate::EPOCH_SECONDS,
+        timestamp: block.header.timestamp,
+    })
 }
 
-/// One note the pool created: its leaf, its slice of the register feed, and the
-/// recipient payload of the operation that created it.
-#[derive(Debug, Clone)]
-pub struct NoteRecord {
-    pub commitment: Fr,
-    pub leaf_index: usize,
-    /// Output position in its operation, which selects the keystream and the payload element.
-    pub output: usize,
-    pub feed_r: Point,
-    pub feed_ct: [Fr; FEED_FIELDS],
-    pub payload: Vec<u8>,
-    /// The pool's register-key version when the note was created, which picks
-    /// the agent's `tk` (0 is the key set at deployment).
-    pub key_version: u64,
-}
-
-/// Shares the public token moved out of the pool.
-#[derive(Debug, Clone)]
-pub struct Outflow {
-    pub to: Address,
-    pub shares: U256,
-    pub tx: B256,
-    /// Whether a withdrawal paid exactly this transfer: same transaction,
-    /// recipient and amount, one transfer per withdrawal. Any other outflow is
-    /// a forced transfer, burn or recovery the pool cannot tell from yield
-    /// (SPEC, Multiplier Rules), which the agent flags at reconciliation, even
-    /// in a transaction that also withdrew.
-    pub by_withdrawal: bool,
-}
-
-/// Marks the outflows a withdrawal paid: each `Withdraw` (transaction,
-/// recipient, shares) pays one token transfer out of the pool, and every
-/// transfer left over stays unexplained.
-fn match_withdrawals(outflows: &mut [Outflow], withdrawals: &[(B256, Address, U256)]) {
-    let mut unpaid = withdrawals.to_vec();
-    for o in outflows.iter_mut() {
-        if let Some(i) = unpaid.iter().position(|w| *w == (o.tx, o.to, o.shares)) {
-            unpaid.swap_remove(i);
-            o.by_withdrawal = true;
-        }
-    }
-}
-
-/// One attestation leaf, as the registry built it.
-#[derive(Debug, Clone)]
-pub struct AttestationRecord {
-    pub owner: Fr,
-    pub attester: Address,
-    pub generation: u64,
-    pub issued_at: u64,
-    pub expires_at: u64,
-    pub leaf_index: usize,
-}
-
-/// A spend the pool recorded: one transfer's or withdrawal's nullifiers.
-#[derive(Debug, Clone)]
-pub struct SpendRecord {
-    pub nullifiers: Vec<Fr>,
-    /// The commitments the same transfer created; empty for a withdrawal.
-    pub output_commitments: Vec<Fr>,
-    pub withdrawn_units: Option<u64>,
-}
-
-/// Everything the wallet and the agent read from chain, rebuilt from events.
-#[derive(Debug, Clone, Default)]
-pub struct ChainView {
-    pub commitments: LeanTree,
-    pub notes: Vec<NoteRecord>,
-    pub nullifiers: HashSet<Fr>,
-    pub spends: Vec<SpendRecord>,
-    pub attestations: LeanTree,
-    pub attestation_records: Vec<AttestationRecord>,
-    /// Leaves whose owner value is not a canonical field element. The registry
-    /// refuses such owners, so only an older registry produces one. The leaf
-    /// stays in `attestations`, which must match the registry's tree, but it
-    /// attests nobody a wallet can name.
-    pub unreadable_attestations: Vec<B256>,
-    pub outflows: Vec<Outflow>,
-}
-
-fn ct_slice<const N: usize>(
-    ct: &[U256; N],
-    j: usize,
-) -> Result<[Fr; FEED_FIELDS], ChainError> {
-    let mut out = [Fr::from(0u64); FEED_FIELDS];
-    for i in 0..FEED_FIELDS {
-        out[i] = fr_of_u256(ct[FEED_FIELDS * j + i])?;
-    }
-    Ok(out)
-}
-
-impl ChainView {
-    /// Rebuilds the view from every event up to the latest block. The three
-    /// log queries are pinned to that block, so a withdrawal mined between
-    /// them cannot show up as a token transfer without its `Withdraw`.
-    pub async fn sync(
-        provider: &DynProvider,
-        d: &Deployment,
-    ) -> Result<Self, ChainError> {
-        let mut view = Self::default();
-        // The trees are built once, in one batch, from all their leaves.
-        let mut commitments = Vec::new();
-        let mut attestations = Vec::new();
-        let mut key_version = 0u64;
-        let mut withdrawals = Vec::new();
-        let to_block = provider.get_block_number().await?;
-
-        let pool_logs = provider
-            .get_logs(
-                &Filter::new()
-                    .address(d.pool)
-                    .from_block(0)
-                    .to_block(to_block),
-            )
-            .await?;
-        for log in pool_logs {
-            let Some(topic) = log.topic0() else { continue };
-            if *topic == IShieldedPool::Deposit::SIGNATURE_HASH {
-                let e = log.log_decode::<IShieldedPool::Deposit>()?.inner.data;
-                let commitment = fr_of_b256(e.commitment)?;
-                commitments.push(commitment);
-                let leaf_index = commitments.len() - 1;
-                view.notes.push(NoteRecord {
-                    commitment,
-                    leaf_index,
-                    output: 0,
-                    feed_r: point_of(&e.feedR)?,
-                    feed_ct: ct_slice(&e.feedCt, 0)?,
-                    payload: e.recipientPayload.to_vec(),
-                    key_version,
-                });
-            } else if *topic == IShieldedPool::Transfer::SIGNATURE_HASH {
-                let e = log.log_decode::<IShieldedPool::Transfer>()?.inner.data;
-                let nullifiers =
-                    vec![fr_of_b256(e.nullifier0)?, fr_of_b256(e.nullifier1)?];
-                view.nullifiers.extend(nullifiers.iter().copied());
-                let outputs =
-                    vec![fr_of_b256(e.commitment0)?, fr_of_b256(e.commitment1)?];
-                for (j, commitment) in outputs.iter().enumerate() {
-                    commitments.push(*commitment);
-                    let leaf_index = commitments.len() - 1;
-                    view.notes.push(NoteRecord {
-                        commitment: *commitment,
-                        leaf_index,
-                        output: j,
-                        feed_r: point_of(&e.feedR)?,
-                        feed_ct: ct_slice(&e.feedCt, j)?,
-                        payload: e.recipientPayload.to_vec(),
-                        key_version,
-                    });
-                }
-                view.spends.push(SpendRecord {
-                    nullifiers,
-                    output_commitments: outputs,
-                    withdrawn_units: None,
-                });
-            } else if *topic == IShieldedPool::Withdraw::SIGNATURE_HASH {
-                let e = log.log_decode::<IShieldedPool::Withdraw>()?.inner.data;
-                let nullifier = fr_of_b256(e.nullifier)?;
-                view.nullifiers.insert(nullifier);
-                withdrawals.push((
-                    log.transaction_hash.unwrap_or_default(),
-                    to_address(e.recipient),
-                    e.shares,
-                ));
-                view.spends.push(SpendRecord {
-                    nullifiers: vec![nullifier],
-                    output_commitments: vec![],
-                    withdrawn_units: Some(e.units),
-                });
-            } else if *topic == IShieldedPool::RegisterKeyRotated::SIGNATURE_HASH {
-                key_version = log
-                    .log_decode::<IShieldedPool::RegisterKeyRotated>()?
-                    .inner
-                    .data
-                    .version;
-            }
-        }
-
-        let outflow_logs = provider
-            .get_logs(
-                &Filter::new()
-                    .address(d.token)
-                    .event_signature(IFundToken::Transfer::SIGNATURE_HASH)
-                    .topic1(d.pool.into_word())
-                    .from_block(0)
-                    .to_block(to_block),
-            )
-            .await?;
-        for log in outflow_logs {
-            let e = log.log_decode::<IFundToken::Transfer>()?.inner.data;
-            view.outflows.push(Outflow {
-                to: to_address(e.to),
-                shares: e.value,
+/// Rebuilds the view from every event up to the latest block. The three log
+/// queries are pinned to that block, so a withdrawal mined between them cannot
+/// show up as a token transfer without its `Withdraw`.
+pub async fn sync(
+    provider: &DynProvider,
+    d: &Deployment,
+) -> Result<ChainView, ChainError> {
+    let to_block = provider.get_block_number().await?;
+    let filters = [
+        Filter::new().address(d.pool),
+        Filter::new()
+            .address(d.token)
+            .event_signature(IFundToken::Transfer::SIGNATURE_HASH)
+            .topic1(d.pool.into_word()),
+        Filter::new()
+            .address(d.registry)
+            .event_signature(IAttestationRegistry::AttestationAdded::SIGNATURE_HASH),
+    ];
+    let mut logs = Vec::new();
+    for filter in filters {
+        for log in provider
+            .get_logs(&filter.from_block(0).to_block(to_block))
+            .await?
+        {
+            logs.push(Logged {
                 tx: log.transaction_hash.unwrap_or_default(),
-                by_withdrawal: false,
+                log: log.inner,
             });
         }
-        match_withdrawals(&mut view.outflows, &withdrawals);
-
-        let registry_logs = provider
-            .get_logs(
-                &Filter::new()
-                    .address(d.registry)
-                    .event_signature(
-                        IAttestationRegistry::AttestationAdded::SIGNATURE_HASH,
-                    )
-                    .from_block(0)
-                    .to_block(to_block),
-            )
-            .await?;
-        for log in registry_logs {
-            let e = log
-                .log_decode::<IAttestationRegistry::AttestationAdded>()?
-                .inner
-                .data;
-            attestations.push(fr_of_b256(e.leaf)?);
-            let leaf_index = attestations.len() - 1;
-            let Ok(owner) = fr_of_b256(e.owner) else {
-                view.unreadable_attestations.push(e.leaf);
-                continue;
-            };
-            view.attestation_records.push(AttestationRecord {
-                owner,
-                attester: to_address(e.attester),
-                generation: e.generation,
-                issued_at: e.issuedAt,
-                expires_at: e.expiresAt,
-                leaf_index,
-            });
-        }
-        view.commitments = LeanTree::from_leaves(&commitments);
-        view.attestations = LeanTree::from_leaves(&attestations);
-        Ok(view)
     }
-
-    /// The newest attestation of `owner` that is still current at `epoch`.
-    pub fn attestation_of(
-        &self,
-        owner: Fr,
-        epoch: u64,
-        min_generation: u64,
-    ) -> Option<&AttestationRecord> {
-        self.attestation_records.iter().rev().find(|r| {
-            r.owner == owner
-                && (epoch + 1) * crate::EPOCH_SECONDS <= r.expires_at
-                && r.generation >= min_generation
-        })
-    }
-}
-
-/// What the agent reconciles against (SPEC, Reconciliation): `U`, the pool's
-/// share balance `B`, and `m`.
-#[derive(Debug, Clone, Copy)]
-pub struct PoolTotals {
-    pub units: u128,
-    pub balance: U256,
-    pub multiplier: U256,
+    Ok(ChainView::from_logs(d, &logs)?)
 }
 
 pub async fn pool_totals(
@@ -826,6 +496,10 @@ pub async fn halted(provider: &DynProvider, d: &Deployment) -> Result<bool, Chai
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
+    use alloy::primitives::Address as AlloyAddress;
+
     use alloy::{
         primitives::{
             Log as PrimitiveLog,
@@ -875,9 +549,7 @@ mod tests {
         let provider = ProviderBuilder::new()
             .connect_mocked_client(asserter)
             .erased();
-        ChainView::sync(&provider, &deployment())
-            .await
-            .expect("sync")
+        sync(&provider, &deployment()).await.expect("sync")
     }
 
     fn withdraw(recipient: AlloyAddress, shares: u64) -> LogData {

@@ -3,22 +3,10 @@
 /// In production, the MPC nodes would each hold a share of the signing key
 /// and produce partial evaluations with DLEQ proofs. Here we simulate
 /// the full flow in-process.
-use ark_bn254::{
-    Fr,
-    G1Affine,
-    G1Projective,
-};
-use ark_ec::{
-    AffineRepr,
-    CurveGroup,
-};
-use ark_std::UniformRand;
+use ark_bn254::G1Affine;
+use resilient_private_identity_core::mpc::Network;
 
 use crate::{
-    domain::voprf::{
-        prove_dleq,
-        share_secret,
-    },
     ports::{
         mpc::{
             BlindEvaluateRequest,
@@ -34,28 +22,16 @@ use crate::{
 
 /// Mock MPC network holding Shamir shares, generic over a link proof verifier.
 pub struct MockMpcNetwork<V: LinkProofVerifier> {
-    pub shares: Vec<(usize, Fr)>,
-    pub secret: Fr,
-    pub pk: G1Affine,
-    pub t: usize,
-    pub n: usize,
-    pub verifier: V,
+    network: Network,
+    verifier: V,
 }
 
 impl<V: LinkProofVerifier> MockMpcNetwork<V> {
     /// Create a new mock MPC network with threshold t, n nodes, and a link proof verifier.
     /// Generates a random secret, splits via Shamir, computes public_key = secret * G.
     pub fn new(t: usize, n: usize, verifier: V) -> Self {
-        let mut rng = ark_std::rand::thread_rng();
-        let secret = Fr::rand(&mut rng);
-        let shares = share_secret(secret, t, n);
-        let pk = (G1Projective::from(G1Affine::generator()) * secret).into_affine();
         Self {
-            shares,
-            secret,
-            pk,
-            t,
-            n,
+            network: Network::new(t, n, &mut ark_std::rand::thread_rng()),
             verifier,
         }
     }
@@ -75,49 +51,37 @@ impl<V: LinkProofVerifier> MpcNetwork for MockMpcNetwork<V> {
             )
             .expect("link proof verification failed");
         assert!(valid, "link proof verification rejected");
-
-        self.shares
-            .iter()
-            .map(|(idx, share)| {
-                let (partial, proof) = prove_dleq(*share, request.blinded_request);
-                PartialEvaluation {
-                    node_index: *idx,
-                    partial,
-                    proof,
-                }
-            })
-            .collect()
+        self.network
+            .evaluate(request.blinded_request, &mut ark_std::rand::thread_rng())
     }
 
     fn public_key(&self) -> G1Affine {
-        self.pk
+        self.network.public_key()
     }
 
     fn threshold(&self) -> usize {
-        self.t
+        self.network.threshold()
     }
 
-    /// Compute the node's public key share from its secret share.
     fn node_public_key(&self, node_index: usize) -> G1Affine {
-        let share = self
-            .shares
-            .iter()
-            .find(|(idx, _)| *idx == node_index)
-            .expect("node index not found");
-        (G1Projective::from(G1Affine::generator()) * share.1).into_affine()
+        self.network.node_public_key(node_index)
     }
 
     fn aggregate_dleq_proof(&self, g_id: G1Affine, raw_nullifier: G1Affine) -> DleqProof {
-        let (q, proof) = prove_dleq(self.secret, g_id);
-        assert_eq!(q, raw_nullifier, "raw_nullifier must equal secret * g_id");
-        proof
+        self.network.aggregate_dleq_proof(
+            g_id,
+            raw_nullifier,
+            &mut ark_std::rand::thread_rng(),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ark_bn254::Fr;
     use ark_ff::PrimeField;
+    use ark_std::UniformRand;
     use sha2::{
         Digest,
         Sha256,
@@ -167,7 +131,7 @@ mod tests {
         let evals = mpc.evaluate(&request);
 
         // Client: pick threshold-many partials and aggregate
-        let partials: Vec<(usize, G1Affine)> = evals[..mpc.t]
+        let partials: Vec<(usize, G1Affine)> = evals[..mpc.threshold()]
             .iter()
             .map(|e| (e.node_index, e.partial))
             .collect();

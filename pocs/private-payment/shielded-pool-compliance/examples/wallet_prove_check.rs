@@ -128,8 +128,13 @@ impl AuditEncryptor for FakeAudit {
     fn committee_version(&self) -> u64 {
         1
     }
-    fn encrypt(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        Ok(self.0.encrypt(plaintext, aad))
+    fn encrypt(
+        &self,
+        plaintext: &[u8],
+        aad: &[u8],
+        rng: &mut impl rand::CryptoRng,
+    ) -> Result<Vec<u8>, CryptoError> {
+        Ok(self.0.encrypt(plaintext, aad, rng))
     }
 }
 
@@ -208,9 +213,9 @@ async fn main() -> ExitCode {
     let attester = Address::from([0xaa; 20]);
     revocations.add_attester(attester).expect("room");
 
-    let alice_sk = SpendingKey::random();
+    let alice_sk = SpendingKey::random(&mut rand::rng());
     let alice = alice_sk.derive_owner_pubkey();
-    let bob = SpendingKey::random().derive_owner_pubkey();
+    let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey();
 
     let alice_rec = register(&attestations, &revocations, alice, attester);
     let bob_rec = register(&attestations, &revocations, bob, attester);
@@ -231,7 +236,7 @@ async fn main() -> ExitCode {
         },
     };
     let clock = FixedClock(EPOCH.0 * shielded_pool_compliance::EPOCH_SECONDS);
-    let audit = FakeAudit(AuditViewingKey::random().public_key());
+    let audit = FakeAudit(AuditViewingKey::random(&mut rand::rng()).public_key());
     let sources = FakeAttestations(vec![(alice, alice_rec), (bob, bob_rec)]);
 
     let mut wallet = Wallet::new(
@@ -239,8 +244,8 @@ async fn main() -> ExitCode {
         attestations,
         WalletKeys {
             spending_key: alice_sk,
-            compliance_viewing_key: ComplianceViewingKey::random(),
-            viewing_key: ViewingKey::random(),
+            compliance_viewing_key: ComplianceViewingKey::random(&mut rand::rng()),
+            viewing_key: ViewingKey::random(&mut rand::rng()),
         },
     );
 
@@ -268,6 +273,7 @@ async fn main() -> ExitCode {
                 token,
                 amount: 10_000,
             },
+            &mut rand::rng(),
         )
         .await
         .expect("wallet builds a deposit");
@@ -304,7 +310,9 @@ async fn main() -> ExitCode {
                     },
                     OwnedNote {
                         note: shielded_pool_compliance::domain::note::Note::zero(
-                            token, alice,
+                            token,
+                            alice,
+                            &mut rand::rng(),
                         ),
                         leaf_index: LeafIndex(0),
                     },
@@ -313,15 +321,16 @@ async fn main() -> ExitCode {
                     TransferOutput {
                         owner: bob,
                         amount: 400,
-                        viewing_pubkey: ViewingKey::random().public_key(),
+                        viewing_pubkey: ViewingKey::random(&mut rand::rng()).public_key(),
                     },
                     TransferOutput {
                         owner: alice,
                         amount: 9_600,
-                        viewing_pubkey: ViewingKey::random().public_key(),
+                        viewing_pubkey: ViewingKey::random(&mut rand::rng()).public_key(),
                     },
                 ],
             },
+            &mut rand::rng(),
         )
         .await
         .expect("wallet builds a transfer");

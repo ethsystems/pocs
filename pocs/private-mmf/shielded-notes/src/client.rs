@@ -44,11 +44,11 @@ pub struct Client {
 
 impl Client {
     pub async fn view(&self) -> Result<ChainView, ChainError> {
-        ChainView::sync(&self.provider, &self.deployment).await
+        chain::sync(&self.provider, &self.deployment).await
     }
 
     pub async fn env(&self) -> Result<PoolEnv, ChainError> {
-        PoolEnv::fetch(&self.provider, &self.deployment).await
+        chain::pool_env(&self.provider, &self.deployment).await
     }
 
     pub async fn submit(

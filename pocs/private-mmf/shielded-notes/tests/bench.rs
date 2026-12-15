@@ -128,11 +128,11 @@ async fn costs_per_operation() {
         !use_mock_proofs(),
         "the benchmark needs real proofs and verifiers"
     );
-    let mut agent = TransferAgent::new();
+    let mut agent = TransferAgent::new(&mut rand::rng());
     let h = Harness::start(&agent);
     seed(&h, &mut agent).await;
-    let mut alice = Investor::new("INV-ALICE");
-    let mut bob = Investor::new("INV-BOB");
+    let mut alice = Investor::new("INV-ALICE", &mut rand::rng());
+    let mut bob = Investor::new("INV-BOB", &mut rand::rng());
     onboard_and_attest(&h, &mut agent, &[&alice, &bob]).await;
     aggregate_deposit(&h, &mut agent, 300 * SHARE).await;
     hand_out(
@@ -170,7 +170,14 @@ async fn costs_per_operation() {
     let agent_address = to_address(h.account(AGENT));
     let (w, payload) = agent
         .wallet
-        .deposit(agent.signer(), &view, &env, 50 * SHARE, agent_address)
+        .deposit(
+            agent.signer(),
+            &view,
+            &env,
+            50 * SHARE,
+            agent_address,
+            &mut rand::rng(),
+        )
         .unwrap();
     let proved = prove_three_times(ProofRequest::Deposit(Box::new(w.clone())));
     let verify = composite
@@ -205,6 +212,7 @@ async fn costs_per_operation() {
             bob.owner(),
             bob.vpk(),
             10 * SHARE,
+            &mut rand::rng(),
         )
         .unwrap();
 
@@ -225,13 +233,14 @@ async fn costs_per_operation() {
             &env,
             vec![notes[0], notes[1]],
             [own(merged), own(0)],
+            &mut rand::rng(),
         )
         .unwrap();
 
     // Claim path: the agent freezes Bob's note in place.
     let target = bob.wallet.spendable(env.epoch)[0].commitment;
     let claim = agent
-        .claim(&view, &env, target, ClaimAction::Freeze)
+        .claim(&view, &env, target, ClaimAction::Freeze, &mut rand::rng())
         .unwrap();
 
     for (name, built) in [
@@ -309,10 +318,13 @@ async fn costs_per_operation() {
     // One part of an onboarding batch: sixteen new investors, with nothing else
     // due, fill it without padding.
     for i in 0..chain::ATTESTATION_PART {
-        Investor::new(&format!("INV-BENCH-{i}")).register_with(&mut agent, &env);
+        Investor::new(&format!("INV-BENCH-{i}"), &mut rand::rng())
+            .register_with(&mut agent, &env);
     }
     let view = agent_client.view().await.unwrap();
-    let round = agent.attestation_batch(&view, &env, &[], 0).unwrap();
+    let round = agent
+        .attestation_batch(&view, &env, &[], 0, &mut rand::rng())
+        .unwrap();
     assert_eq!(round.batch.parts().len(), 1);
     let receipts =
         chain::add_attestations(&h.provider(AGENT), &h.deployment, &round.batch)

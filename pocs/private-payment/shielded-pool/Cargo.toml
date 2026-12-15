@@ -6,28 +6,24 @@ edition = "2024"
 [lib]
 path = "src/lib/lib.rs"
 
+[workspace]
+members = ["core"]
+
 [dependencies]
 tokio = { version = "1.49", features = ["full", "process"] }
 alloy = { version = "1.1", features = ["node-bindings", "sol-types", "essentials"] }
-ark-ff = "0.4.2"
-ark-bn254 = "0.4"
-light-poseidon = "0.2"
-zk-kit-lean-imt = "0.1.1"
-k256 = { version = "0.14", features = ["ecdh"] }
-sealring = { version = "0.3.0", features = ["std", "k256"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+shielded-pool-core = { path = "core" }
 toml = "0.8"
 hex = "0.4"
 thiserror = "2.0"
-rand = "0.10"
-tracing = "0.1"
 tempfile = "3.0"
 
 [dev-dependencies]
 barretenberg-rs = { version = "=6.0.0", default-features = false, features = ["ffi"] }
 base64 = "0.22"
 flate2 = "1"
+rand = "0.10"
+serde_json = "1.0"
 sha2 = "0.10"
 tokio-test = "0.4"
 trace-recorder = { path = "../../../crates/trace-recorder" }
@@ -35,3 +31,12 @@ trace-recorder = { path = "../../../crates/trace-recorder" }
 [features]
 # Writes the end-to-end run to `traces/<scenario>.jsonl`.
 trace = []
+
+# The wasm build of the core: `cargo build -p shielded-pool-core --target
+# wasm32-unknown-unknown --profile wasm --features wasm`.
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

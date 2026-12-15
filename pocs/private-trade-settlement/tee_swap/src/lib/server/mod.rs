@@ -20,7 +20,7 @@ use self::routes::{
 
 /// Start the RA-TLS HTTPS server.
 ///
-/// 1. Generates a self-signed RA-TLS certificate (P-256 key + mock attestation)
+/// 1. Generates a self-signed RA-TLS certificate (`tls_key` + mock attestation)
 /// 2. Configures rustls with the certificate
 /// 3. Binds an HTTPS server with axum routes
 ///
@@ -29,9 +29,10 @@ pub async fn start_server<C: ChainPort>(
     coordinator: Arc<SwapCoordinator<C, InMemorySwapStore>>,
     tee: &impl crate::ports::tee::TeeRuntime,
     addr: SocketAddr,
+    tls_key: rcgen::KeyPair,
 ) -> Result<(axum_server::Handle, SocketAddr), ServerError> {
     // 1. Generate RA-TLS certificate
-    let ra_cert = generate_ra_tls_cert(tee)
+    let ra_cert = generate_ra_tls_cert(tee, tls_key)
         .await
         .map_err(|e| ServerError::Cert(e.to_string()))?;
 
@@ -146,12 +147,13 @@ mod tests {
             meta_a.pk_x(),
             B256::ZERO,
             B256::ZERO,
+            &mut rng,
         );
         tree_a.insert_commitment(&note_a.commitment());
         let proof_a = tree_a.generate_proof(0).unwrap();
         let root_a = tree_a.current_root().unwrap();
         let lock_a =
-            prepare_lock(&terms, &meta_a, &meta_b.pk.into(), &note_a, &proof_a, root_a);
+            prepare_lock(&terms, &meta_a, &meta_b.pk.into(), &note_a, &proof_a, root_a, &mut rng);
 
         let mut tree_b = LocalMerkleTree::new();
         let note_b = Note::new(
@@ -161,12 +163,13 @@ mod tests {
             meta_b.pk_x(),
             B256::ZERO,
             B256::ZERO,
+            &mut rng,
         );
         tree_b.insert_commitment(&note_b.commitment());
         let proof_b = tree_b.generate_proof(0).unwrap();
         let root_b = tree_b.current_root().unwrap();
         let lock_b =
-            prepare_lock(&terms, &meta_b, &meta_a.pk.into(), &note_b, &proof_b, root_b);
+            prepare_lock(&terms, &meta_b, &meta_a.pk.into(), &note_b, &proof_b, root_b, &mut rng);
 
         let lock_data_a = SwapLockData {
             commitment: lock_a.locked_note.commitment().0,
@@ -213,7 +216,8 @@ mod tests {
         let tee = MockTeeRuntime::new(Address::repeat_byte(0x42));
         let addr = "127.0.0.1:0".parse().unwrap();
 
-        let (handle, bound_addr) = start_server(coordinator, &tee, addr)
+        let (handle, bound_addr) =
+            start_server(coordinator, &tee, addr, rcgen::KeyPair::generate().unwrap())
             .await
             .expect("server should start");
 

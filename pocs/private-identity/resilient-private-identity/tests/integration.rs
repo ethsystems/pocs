@@ -20,15 +20,20 @@
 //! cargo test --test integration -- --nocapture
 //! ```
 
-mod trace;
-
 use std::{
-    path::PathBuf,
+    path::{
+        Path,
+        PathBuf,
+    },
     process::Command,
+    time::Duration,
 };
 
 use alloy::{
-    network::EthereumWallet,
+    network::{
+        EthereumWallet,
+        TransactionBuilder,
+    },
     node_bindings::{
         Anvil,
         AnvilInstance,
@@ -43,17 +48,12 @@ use alloy::{
         Provider,
         ProviderBuilder,
     },
-    rpc::types::TransactionReceipt,
+    rpc::types::TransactionRequest,
     signers::local::PrivateKeySigner,
     sol,
-    sol_types::SolError,
 };
-use ark_bn254::{
-    Fr,
-    G1Affine,
-};
+use ark_bn254::Fr;
 use ark_ff::{
-    AdditiveGroup,
     BigInteger,
     PrimeField,
 };
@@ -67,27 +67,32 @@ use resilient_private_identity::{
     },
     client::IdentityClient,
     ports::{
-        merkle::MerkleStore,
         mpc::MpcNetwork,
+        proof::LinkProofVerifier,
     },
     poseidon::hash_external_nullifier,
-    types::{
-        EnrollmentData,
-        Identity,
-        MembershipProofData,
-        Predicate,
-    },
+    types::Predicate,
 };
-use trace::{
-    AgeCheck,
-    Attempt,
-    Contracts,
-    Party,
-    Proposal,
-    RecordingMpc,
-    Refusal,
-    Scenario,
-    Tracer,
+use resilient_private_identity_core::{
+    circuit::Witness,
+    run::{
+        Call,
+        Deployment,
+        Prepared,
+        Receipt,
+        Run,
+    },
+    scenario::{
+        GENESIS_TIMESTAMP,
+        Move,
+        Scenario,
+    },
+    trace::no_notes,
+};
+use trace_recorder::{
+    Header,
+    Recorder,
+    Step,
 };
 
 // Contract interfaces via alloy::sol!
@@ -228,6 +233,9 @@ fn deploy_contracts(
             "--private-key",
             deployer_private_key,
             "--broadcast",
+            // One transaction per block, so the deploy takes the same blocks on
+            // every run.
+            "--slow",
         ])
         .env("USE_MOCK_VERIFIER", use_mock)
         .env("GOVERNANCE", deployer_address)
@@ -540,478 +548,354 @@ impl Drop for RestoreOnDrop {
     }
 }
 
-const STAKE: U256 = U256::from_limbs([100_000_000_000_000_000, 0, 0, 0]); // 0.1 ether
-const ALICE_USER_ID: &str = "email:alice@example.com";
-const CAROL_USER_ID: &str = "email:carol@example.com";
-/// age_over_18, nationality (840 = US), name_hash placeholder, enrollment_day.
-const ALICE_ATTRS: [u64; 4] = [1, 840, 0, 20178];
-/// Carol is also over 18, so the age check cannot tell the two holders apart.
-const CAROL_ATTRS: [u64; 4] = [1, 276, 0, 20178];
-const AGE_OVER_18: Predicate = Predicate {
-    predicate_type: 1,
-    attr_index: 0,
-    value: Fr::ZERO,
-};
+/// When set, `Stage::play` writes the deployment and the chain state after the
+/// deployment under this directory, for the wasm runner (`scripts/export.sh`).
+const EXPORTS: &str = "RESILIENT_PRIVATE_IDENTITY_EXPORTS";
 
-type Mpc = RecordingMpc<MockMpcNetwork<BBProver>>;
-type RealClient = IdentityClient<BBProver, Mpc, LeanImtMerkleStore>;
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
 
-/// One real-proof run: a fresh Anvil node with the contracts deployed against `mpc`'s
-/// key. Real-proof tests take turns, because `BBProver` shares each circuit's
-/// `Prover.toml` and `target/` files; the turn ends after the files are restored.
+/// One real-proof run: a fresh Anvil node with the contracts deployed against the
+/// run's first MPC key, and the core's `Run`, which plays every party: each move is
+/// proved with `BBProver` and sent from its party's account. Blocks start at
+/// `GENESIS_TIMESTAMP` and come one second apart, so every run builds the same chain.
+/// Real-proof tests take turns, because `BBProver` shares each circuit's `Prover.toml`
+/// and `target/` files; the turn ends after the files are restored.
 struct Stage {
     anvil: AnvilInstance,
-    contracts: Contracts,
+    prover: BBProver,
+    run: Run,
     _prover_tomls: RestoreOnDrop,
     _turn: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl Stage {
-    async fn new(mpc: &impl MpcNetwork, guardian: &Party) -> Self {
+    /// Deploys, records the deployment, exports the state it left when
+    /// `RESILIENT_PRIVATE_IDENTITY_EXPORTS` is set, then plays every move.
+    async fn play(scenario: Scenario) -> Self {
         static PROVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let turn = PROVING.lock().await;
         let prover_tomls = RestoreOnDrop::snapshot(
             ["enrollment", "link_proof", "membership"]
                 .map(|circuit| root().join("circuits").join(circuit).join("Prover.toml")),
         );
-        let anvil = Anvil::new().spawn();
-        let key = mpc.public_key();
+        let anvil = Anvil::new()
+            .args(["--timestamp", &GENESIS_TIMESTAMP.to_string()])
+            .spawn();
+        let provider =
+            DynProvider::new(ProviderBuilder::new().connect_http(anvil.endpoint_url()));
+        provider
+            .raw_request::<_, ()>("anvil_setBlockTimestampInterval".into(), (1,))
+            .await
+            .expect("fixed block times");
+        let key = Run::first_mpc_key();
         let governance = format!("0x{}", alloy::hex::encode(anvil.keys()[0].to_bytes()));
+        let guardian = scenario
+            .guardian
+            .account
+            .expect("the guardian has an account");
         let (identity_tree, enrollment, identity_verifier) = deploy_contracts(
             &anvil.endpoint(),
             &governance,
             &fq_to_u256(key.x),
             &fq_to_u256(key.y),
-            anvil.addresses()[guardian.account.expect("the guardian has an account")],
+            anvil.addresses()[guardian],
             VerifierVariant::Real,
         );
-        Self {
-            anvil,
-            contracts: Contracts {
+        let mut run = Run::new(
+            scenario,
+            Deployment {
                 identity_tree,
                 enrollment,
                 identity_verifier,
+                accounts: anvil.addresses().to_vec(),
             },
+        );
+        let stake = IEnrollment::new(enrollment, &provider)
+            .stakeAmount()
+            .call()
+            .await
+            .expect("Enrollment.stakeAmount");
+        let mut balances = Vec::new();
+        for &address in anvil.addresses() {
+            balances.push(provider.get_balance(address).await.expect("eth_getBalance"));
+        }
+        run.deploy(stake, &balances);
+        let mut stage = Self {
+            anvil,
+            prover: BBProver::new(root()),
+            run,
             _prover_tomls: prover_tomls,
             _turn: turn,
+        };
+        stage.export().await;
+        for step in stage.run.scenario().moves.clone() {
+            stage.step(&step).await;
+        }
+        stage
+    }
+
+    fn provider(&self) -> DynProvider {
+        DynProvider::new(ProviderBuilder::new().connect_http(self.anvil.endpoint_url()))
+    }
+
+    /// Writes `state/<scenario>.json`, the chain as the deployment left it, which the
+    /// wasm runner loads before it plays the moves; `deployment.json`, which `Run::resume`
+    /// takes; and each called contract's ABI and code.
+    async fn export(&self) {
+        let Some(dir) = std::env::var_os(EXPORTS).map(PathBuf::from) else {
+            return;
+        };
+        let provider = self.provider();
+        let deployment = self.run.deployment();
+        let contracts = dir.join("contracts");
+        std::fs::create_dir_all(&contracts).expect("create the contracts directory");
+        for (name, address) in [
+            ("IdentityTree", deployment.identity_tree),
+            ("Enrollment", deployment.enrollment),
+            ("IdentityVerifier", deployment.identity_verifier),
+        ] {
+            let artifact = root().join(format!("contracts/out/{name}.sol/{name}.json"));
+            let artifact: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(artifact).expect("a forge artifact"),
+            )
+            .expect("JSON");
+            let code = provider.get_code_at(address).await.expect("eth_getCode");
+            let exported = serde_json::json!({
+                "abi": artifact["abi"],
+                "deployedBytecode": code,
+            });
+            std::fs::write(contracts.join(format!("{name}.json")), exported.to_string())
+                .expect("write the contract");
+        }
+        let dump: String = provider
+            .raw_request("anvil_dumpState".into(), ())
+            .await
+            .expect("anvil_dumpState");
+        let gzip = alloy::hex::decode(dump.trim_start_matches("0x")).expect("hex");
+        let mut state: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_reader(flate2::read::GzDecoder::new(&gzip[..]))
+                .expect("gzipped JSON");
+        // The wasm runner loads the accounts; the block and transaction history is most of
+        // the dump.
+        state.retain(|key, _| {
+            matches!(key.as_str(), "block" | "accounts" | "best_block_number")
+        });
+        let states = dir.join("state");
+        std::fs::create_dir_all(&states).expect("create the state directory");
+        std::fs::write(
+            states.join(format!("{}.json", self.run.scenario().name)),
+            serde_json::to_string(&state).expect("serialize"),
+        )
+        .expect("write the state");
+        std::fs::write(
+            dir.join("deployment.json"),
+            serde_json::to_string_pretty(deployment).expect("serialize"),
+        )
+        .expect("write the deployment");
+    }
+
+    /// Proves and sends or hands over one move, records its outcome, and checks the
+    /// balances the run folded against the chain's.
+    async fn step(&mut self, step: &Move<'_>) {
+        match self.run.prepare(step).expect("the move prepares") {
+            Prepared::Prove(witness) => {
+                let proof = self.prove(&witness);
+                let call = self.run.call(&proof).expect("a prepared move");
+                self.send(call).await;
+            }
+            Prepared::Present { witness, .. } => {
+                let proof = self.prove(&witness);
+                // The MPC network's nodes check the link proof before they answer.
+                if let Witness::Link(w) = &witness {
+                    let valid = self
+                        .prover
+                        .verify_link_proof(
+                            &proof,
+                            w.identity_commitment,
+                            w.blinded_request,
+                            w.g_id,
+                        )
+                        .expect("bb verifies");
+                    assert!(valid, "the MPC network refuses the link proof");
+                }
+                self.run
+                    .message(&proof)
+                    .expect("the trace has copy for the message");
+            }
+            Prepared::Send(call) => self.send(call).await,
+        }
+        let provider = self.provider();
+        for (address, folded) in self.run.balances() {
+            let balance = provider.get_balance(address).await.expect("eth_getBalance");
+            assert_eq!(folded, balance, "the run's balance of {address}");
         }
     }
 
-    /// A provider that signs as `party`.
-    fn connect(&self, party: &Party) -> DynProvider {
-        let key =
-            self.anvil.keys()[party.account.expect("the party has an account")].clone();
-        ProviderBuilder::new()
-            .wallet(EthereumWallet::from(PrivateKeySigner::from(key)))
-            .connect_http(self.anvil.endpoint_url())
-            .erased()
+    fn prove(&self, witness: &Witness) -> Vec<u8> {
+        println!("Generating {} proof...", witness.circuit());
+        self.prover
+            .prove(witness.circuit(), &witness.inputs())
+            .expect("the witness proves")
     }
 
-    fn address(&self, party: &Party) -> Address {
-        self.anvil.addresses()[party.account.expect("the party has an account")]
+    /// Sends `call` from its sender's wallet, after mining the blocks it waits for. The
+    /// wallet simulates it first and does not send a call the contracts would refuse;
+    /// the revert data goes to the run.
+    async fn send(&mut self, call: Call) {
+        if call.mine > 0 {
+            self.provider()
+                .raw_request::<_, ()>("anvil_mine".into(), (U256::from(call.mine),))
+                .await
+                .expect("anvil mines");
+        }
+        let account = self
+            .anvil
+            .addresses()
+            .iter()
+            .position(|a| *a == call.from)
+            .expect("an account of the node");
+        let wallet = ProviderBuilder::new()
+            .wallet(PrivateKeySigner::from(self.anvil.keys()[account].clone()))
+            .connect_http(self.anvil.endpoint_url());
+        let request = TransactionRequest::default()
+            .with_from(call.from)
+            .with_to(call.to)
+            .with_input(call.data.clone())
+            .with_value(call.value);
+        match wallet.send_transaction(request).await {
+            Ok(pending) => {
+                let landed = pending
+                    .with_timeout(Some(Duration::from_secs(120)))
+                    .get_receipt()
+                    .await
+                    .expect("a receipt");
+                assert!(landed.status(), "the transaction reverted");
+                let receipt = Receipt {
+                    tx_hash: landed.transaction_hash,
+                    block_number: landed.block_number.expect("a mined receipt"),
+                    gas_used: landed.gas_used,
+                    effective_gas_price: landed.effective_gas_price,
+                    from: landed.from,
+                    to: landed.to.expect("a call, not a deployment"),
+                    input: call.data,
+                    logs: landed
+                        .inner
+                        .logs()
+                        .iter()
+                        .map(|log| log.inner.clone())
+                        .collect(),
+                };
+                self.run.landed(&receipt).map(drop)
+            }
+            Err(error) => {
+                let revert = error
+                    .as_error_resp()
+                    .and_then(|e| e.as_revert_data())
+                    .unwrap_or_else(|| panic!("not a revert: {error}"));
+                self.run.refused(&revert).map(drop)
+            }
+        }
+        .expect("the trace has copy for the outcome");
     }
 
-    fn tracer(&self, scenario: Scenario) -> Tracer {
-        Tracer::new(
-            scenario,
-            self.connect(&trace::GOVERNANCE),
-            self.anvil.addresses(),
-            self.contracts,
-        )
-    }
-
-    fn enrollment(&self, party: &Party) -> IEnrollment::IEnrollmentInstance<DynProvider> {
-        IEnrollment::new(self.contracts.enrollment, self.connect(party))
-    }
-
-    fn verifier(
-        &self,
-        party: &Party,
-    ) -> IIdentityVerifier::IIdentityVerifierInstance<DynProvider> {
-        IIdentityVerifier::new(self.contracts.identity_verifier, self.connect(party))
+    /// Checks the trace as a consumer would. Under `--features trace` it then writes
+    /// it; otherwise it fails if the words differ from the committed trace.
+    fn finish(self) {
+        let path = root()
+            .join("traces")
+            .join(format!("{}.jsonl", self.run.scenario().name));
+        let recorder = self.run.into_recorder();
+        if cfg!(feature = "trace") {
+            recorder
+                .finish(&path, no_notes)
+                .expect("the trace checks and writes");
+        } else {
+            recorder.check(no_notes).expect("the trace checks");
+            assert_same_words(&recorder, &path);
+        }
     }
 }
 
-fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-/// A client whose MPC network runs in process and checks link proofs with `bb`.
-fn real_client(mpc: Mpc) -> RealClient {
-    IdentityClient::new(BBProver::new(root()), mpc, LeanImtMerkleStore::new())
-}
-
-fn real_mpc() -> Mpc {
-    RecordingMpc::new(MockMpcNetwork::new(4, 7, BBProver::new(root())))
-}
-
-async fn enroll<P: Provider>(
-    enrollment: &IEnrollment::IEnrollmentInstance<P>,
-    data: &EnrollmentData,
-    proof: &[u8],
-) -> Result<TransactionReceipt, alloy::contract::Error> {
-    let pending = enrollment
-        .enroll(
-            fr_to_u256(data.leaf),
-            fr_to_u256(data.enrollment_nullifier),
-            fq_to_u256(data.g_id.x),
-            fq_to_u256(data.g_id.y),
-            Bytes::copy_from_slice(proof),
-        )
-        .value(STAKE)
-        .send()
-        .await?;
-    Ok(pending.get_receipt().await.expect("an enrollment receipt"))
-}
-
-/// `holder` gets an enrollment nullifier from the MPC network and enrolls from her
-/// own account; the trace records both steps.
-async fn enroll_holder(
-    stage: &Stage,
-    trace: &mut Tracer,
-    client: &mut RealClient,
-    holder: &Party,
-    user_id: &str,
-    attrs: [u64; 4],
-) -> (Identity, EnrollmentData) {
-    let (identity, data, proof) = client
-        .enroll(user_id, attrs.map(Fr::from), 1)
-        .expect("the enrollment proves");
-    trace
-        .evaluate(holder, client.mpc_network.take(), Attempt::First)
-        .await;
-    let receipt = enroll(&stage.enrollment(holder), &data, &proof)
-        .await
-        .expect("the enrollment lands");
-    trace.enroll(holder, &receipt, &data, &proof).await;
-    (identity, data)
-}
-
-async fn verify<P: Provider>(
-    verifier: &IIdentityVerifier::IIdentityVerifierInstance<P>,
-    proof: &MembershipProofData,
-) -> Result<TransactionReceipt, alloy::contract::Error> {
-    let pending = verifier
-        .verifyProof(
-            Bytes::copy_from_slice(&proof.proof_bytes),
-            fr_to_u256(proof.root),
-            fr_to_u256(proof.nullifier),
-            fr_to_u256(proof.external_nullifier),
-            U256::from(proof.version),
-            U256::from(proof.predicate_type),
-            U256::from(proof.predicate_attr_index),
-            fr_to_u256(proof.predicate_value),
-            fr_to_u256(proof.predicate_result),
-        )
-        .send()
-        .await?;
-    Ok(pending.get_receipt().await.expect("a verification receipt"))
-}
-
-/// `relying_party` asks for the age check under `check`, Alice proves it, and the
-/// relying party submits the proof from its own account.
-async fn prove_to(
-    stage: &Stage,
-    trace: &mut Tracer,
-    client: &RealClient,
-    alice: &Identity,
-    relying_party: &Party,
-    check: &AgeCheck,
-) -> MembershipProofData {
-    let external_nullifier = hash_external_nullifier(
-        Fr::from(check.chain_id),
-        check.verifier_address(),
-        Fr::from(check.scope),
+/// The words a re-record would change: titles, the summary, the simplifications, the
+/// terms, each step's phase and plain copy, and every cell. The data around them
+/// changes on every run.
+fn words(header: &Header<'_>, steps: &[Step<'_>]) -> Vec<String> {
+    let mut words = vec![header.title.to_string(), header.summary.to_string()];
+    words.extend(header.simplifications.iter().map(ToString::to_string));
+    words.extend(
+        header
+            .terms
+            .iter()
+            .map(|t| format!("{}: {}", t.term, t.means)),
     );
-    let proof = client
-        .generate_membership_proof(alice, external_nullifier, &AGE_OVER_18)
-        .expect("the membership proof proves");
-    trace.prove(relying_party, check, &proof).await;
-    let receipt = verify(&stage.verifier(relying_party), &proof)
-        .await
-        .expect("the membership proof verifies on-chain");
-    trace.verify(relying_party, &receipt).await;
-    proof
+    words.extend(header.chapters.iter().map(|c| {
+        format!(
+            "{} {}: {} | {} | {:?}",
+            c.id, c.title, c.preview, c.recap, c.steps
+        )
+    }));
+    for step in steps {
+        words.push(step.title.to_string());
+        words.push(format!("{:?}", step.phase));
+        if let Some(plain) = &step.plain {
+            words.push(plain.title.to_string());
+            words.push(plain.body.to_string());
+            words.push(format!("{:?} {:?}", plain.label, plain.command));
+            words.extend(plain.sees.iter().map(|(o, s)| format!("{o} sees: {s}")));
+        }
+        for (observer, row) in &step.observations {
+            for (field, cell) in row {
+                words.push(format!("{observer}.{field}: {:?} {}", cell.level, cell.why));
+            }
+        }
+    }
+    words
 }
 
-async fn landed(
-    call: impl std::future::IntoFuture<
-        Output = Result<
-            alloy::providers::PendingTransactionBuilder<alloy::network::Ethereum>,
-            alloy::contract::Error,
-        >,
-    >,
-) -> Result<TransactionReceipt, alloy::contract::Error> {
-    let receipt = call
-        .await?
-        .with_timeout(Some(std::time::Duration::from_secs(120)))
-        .get_receipt()
-        .await
-        .expect("a receipt");
-    assert!(receipt.status(), "the transaction reverted");
-    Ok(receipt)
-}
-
-/// The call failed with error `E`, which the node reported while estimating gas.
-fn refused_with<E: SolError>(result: Result<TransactionReceipt, alloy::contract::Error>) {
-    let error = result.expect_err("the call is refused");
-    assert!(
-        error.as_decoded_error::<E>().is_some(),
-        "expected {}, got {error}",
-        E::SIGNATURE
+/// Fails when the core no longer says what the committed trace says.
+fn assert_same_words(recorder: &Recorder<'_>, path: &Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let committed = trace_recorder::parse(&text).expect("the committed trace parses");
+    assert_eq!(
+        words(recorder.header(), recorder.steps()),
+        words(&committed.header, &committed.steps),
+        "{} is stale: re-record it with --features trace",
+        path.display()
     );
 }
 
-/// Integration test with real ZK proofs generated by nargo + bb (Barretenberg).
-///
-/// This test deploys real HonkVerifier contracts and generates actual ZK proofs
-/// that are verified on-chain. Requires `nargo` and `bb` to be installed. Alice,
-/// the relying party and governance use separate accounts. It records the demo
-/// trace `traces/voprf_enrollment_and_age_proof.jsonl` (see `trace/mod.rs`).
-///
-/// Run with:
+/// Integration tests with real ZK proofs generated by nargo + bb (Barretenberg),
+/// verified on-chain by the generated HonkVerifier contracts. Each records its demo
+/// trace under `traces/` (see the core's `trace.rs`). Run with:
 /// ```bash
 /// cargo test --test integration test_real_proofs -- --nocapture
 /// ```
 #[tokio::test]
 async fn test_real_proofs_enrollment_and_verification() {
-    let mpc = real_mpc();
-    let stage = Stage::new(&mpc, &trace::GOVERNANCE).await;
-    let mut trace = stage.tracer(Scenario::age_check());
-    trace.deploy().await;
-    let mut client = real_client(mpc);
-
-    let (alice, enrolled) = enroll_holder(
-        &stage,
-        &mut trace,
-        &mut client,
-        &trace::ALICE,
-        ALICE_USER_ID,
-        ALICE_ATTRS,
-    )
-    .await;
-
-    // The relying party asks for age_over_18 == 1 and submits Alice's proof.
-    let check = AgeCheck {
-        chain_id: trace::CHAIN_ID,
-        verifier_address: Address::ZERO,
-        scope: 1,
-    };
-    let rp = &trace::THE_RELYING_PARTY;
-    let proof = prove_to(&stage, &mut trace, &client, &alice, rp, &check).await;
-
-    // The same proof is refused a second time.
-    refused_with::<IIdentityVerifier::NullifierUsed>(
-        verify(&stage.verifier(rp), &proof).await,
-    );
-    trace.refuse(Refusal::Replay { relying_party: rp }).await;
-
-    // A second enrollment for the same email reaches the same enrollment nullifier.
-    let (_, second_data, second_proof) = client
-        .enroll(ALICE_USER_ID, ALICE_ATTRS.map(Fr::from), 1)
-        .expect("the second enrollment proves");
-    assert_eq!(
-        second_data.enrollment_nullifier, enrolled.enrollment_nullifier,
-        "the vOPRF is deterministic per user id"
-    );
-    trace
-        .evaluate(&trace::ALICE, client.mpc_network.take(), Attempt::Repeat)
-        .await;
-    refused_with::<IIdentityTree::DuplicateEnrollmentNullifier>(
-        enroll(
-            &stage.enrollment(&trace::ALICE),
-            &second_data,
-            &second_proof,
-        )
-        .await,
-    );
-    trace
-        .refuse(Refusal::DuplicateEnrollment {
-            data: &second_data,
-            proof: &second_proof,
-        })
-        .await;
-
-    trace.finish();
+    Stage::play(Scenario::age_check()).await.finish();
 }
 
 /// Alice and Carol enroll; Alice proves the same predicate to two relying parties,
-/// each under an external nullifier built from its own address. Records
-/// `traces/voprf_age_proofs_at_two_relying_parties.jsonl`.
+/// each under an external nullifier built from its own address.
 #[tokio::test]
 async fn test_real_proofs_two_relying_parties() {
-    let mpc = real_mpc();
-    let stage = Stage::new(&mpc, &trace::GOVERNANCE).await;
-    let mut trace = stage.tracer(Scenario::two_relying_parties());
-    trace.deploy().await;
-    let mut client = real_client(mpc);
-
-    // One client keeps the local tree, so Alice's path covers Carol's leaf too.
-    let (alice, _) = enroll_holder(
-        &stage,
-        &mut trace,
-        &mut client,
-        &trace::ALICE,
-        ALICE_USER_ID,
-        ALICE_ATTRS,
-    )
-    .await;
-    enroll_holder(
-        &stage,
-        &mut trace,
-        &mut client,
-        &trace::CAROL,
-        CAROL_USER_ID,
-        CAROL_ATTRS,
-    )
-    .await;
-
-    let mut nullifiers = Vec::new();
-    for rp in [&trace::RELYING_PARTY_A, &trace::RELYING_PARTY_B] {
-        let check = AgeCheck {
-            chain_id: trace::CHAIN_ID,
-            verifier_address: stage.address(rp),
-            scope: 1,
-        };
-        let proof = prove_to(&stage, &mut trace, &client, &alice, rp, &check).await;
-        nullifiers.push(proof.nullifier);
-    }
-    assert_ne!(
-        nullifiers[0], nullifiers[1],
-        "each relying party gets its own use tag"
-    );
-
-    trace.finish();
+    Stage::play(Scenario::two_relying_parties()).await.finish();
 }
 
 /// Alice enrolls, another account fails to unstake her leaf, and Alice unstakes and
-/// gets her stake back. Records `traces/voprf_enrollment_unstake_refund.jsonl`.
+/// gets her stake back.
 #[tokio::test]
 async fn test_real_proofs_unstake() {
-    let mpc = real_mpc();
-    let stage = Stage::new(&mpc, &trace::GOVERNANCE).await;
-    let mut trace = stage.tracer(Scenario::unstake());
-    trace.deploy().await;
-    let mut client = real_client(mpc);
-
-    let (alice, enrolled) = enroll_holder(
-        &stage,
-        &mut trace,
-        &mut client,
-        &trace::ALICE,
-        ALICE_USER_ID,
-        ALICE_ATTRS,
-    )
-    .await;
-    let siblings: Vec<U256> = client
-        .merkle_store
-        .get_proof(alice.leaf_index as usize)
-        .siblings
-        .into_iter()
-        .map(fr_to_u256)
-        .collect();
-    let leaf = fr_to_u256(enrolled.leaf);
-
-    let stranger = stage.enrollment(&trace::STRANGER);
-    refused_with::<IEnrollment::NotStaker>(
-        landed(stranger.unstake(leaf, siblings.clone()).send()).await,
-    );
-    trace.refuse(Refusal::NotStaker).await;
-
-    let provider = stage.connect(&trace::ALICE);
-    let before = provider
-        .get_balance(stage.address(&trace::ALICE))
-        .await
-        .unwrap();
-    let receipt = landed(
-        stage
-            .enrollment(&trace::ALICE)
-            .unstake(leaf, siblings)
-            .send(),
-    )
-    .await
-    .expect("Alice unstakes");
-    let after = provider
-        .get_balance(stage.address(&trace::ALICE))
-        .await
-        .unwrap();
-    let gas = U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
-    assert_eq!(after + gas, before + STAKE, "the stake comes back");
-    trace.unstake(&receipt).await;
-
-    trace.finish();
+    Stage::play(Scenario::unstake()).await.finish();
 }
 
 /// Governance rotates the MPC key after the timelock, Alice enrolls under the new
-/// key, and the guardian vetoes a second proposal. Records
-/// `traces/voprf_mpc_key_rotation_and_veto.jsonl`.
+/// key, and the guardian vetoes a second proposal.
 #[tokio::test]
 async fn test_real_proofs_mpc_key_rotation() {
-    let first = real_mpc();
-    let stage = Stage::new(&first, &trace::GUARDIAN).await;
-    let mut trace = stage.tracer(Scenario::key_rotation());
-    trace.deploy().await;
-    let governance = stage.enrollment(&trace::GOVERNANCE_ONLY);
-
-    let second = real_mpc();
-    let key = second.public_key();
-    let receipt = landed(
-        governance
-            .proposeMPCPublicKey(fq_to_u256(key.x), fq_to_u256(key.y))
-            .send(),
-    )
-    .await
-    .expect("governance proposes a key");
-    trace.propose(&receipt, Proposal::First).await;
-
-    // A fresh provider: a refused call still takes a nonce from its provider's
-    // cache, and `governance` must not skip one.
-    refused_with::<IEnrollment::TimelockNotExpired>(
-        landed(
-            stage
-                .enrollment(&trace::GOVERNANCE_ONLY)
-                .finalizeMPCPublicKey()
-                .send(),
-        )
-        .await,
-    );
-    trace.refuse(Refusal::EarlyFinalize).await;
-
-    // Pass TIMELOCK_BLOCKS.
-    stage
-        .connect(&trace::GOVERNANCE_ONLY)
-        .raw_request::<_, ()>("anvil_mine".into(), (U256::from(14_400),))
-        .await
-        .expect("anvil mines the timelock");
-    let receipt = landed(governance.finalizeMPCPublicKey().send())
-        .await
-        .expect("governance finalizes the key");
-    trace.finalize(&receipt).await;
-
-    let mut client = real_client(second);
-    enroll_holder(
-        &stage,
-        &mut trace,
-        &mut client,
-        &trace::ALICE,
-        ALICE_USER_ID,
-        ALICE_ATTRS,
-    )
-    .await;
-
-    let third: G1Affine = MockMpcNetwork::new(4, 7, MockProofBackend).public_key();
-    let receipt = landed(
-        governance
-            .proposeMPCPublicKey(fq_to_u256(third.x), fq_to_u256(third.y))
-            .send(),
-    )
-    .await
-    .expect("governance proposes another key");
-    trace.propose(&receipt, Proposal::Second).await;
-    let receipt = landed(stage.enrollment(&trace::GUARDIAN).vetoPendingKey().send())
-        .await
-        .expect("the guardian vetoes");
-    trace.veto(&receipt).await;
-
-    trace.finish();
+    Stage::play(Scenario::key_rotation()).await.finish();
 }

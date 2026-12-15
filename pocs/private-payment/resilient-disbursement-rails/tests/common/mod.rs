@@ -1,167 +1,90 @@
-//! Shared test harness for resilient-disbursement-rails integration tests.
+//! Shared end-to-end harness: an anvil node the test spawns itself, the contracts
+//! deployed into it with the forge script, and `Stage`, which plays a scenario through
+//! the core's `Run`: it sends the setup and records it, proves each claim with the
+//! test backend, sends it from the relay's account and records its receipt, its
+//! revert or the prover's refusal.
 //!
-//! Wires the production-shaped flow end-to-end:
-//!   Funder.sign_round_header / sign_roster
-//!     -> RoundFactory.publishRound (funder_sig recorded on-chain)
-//!     -> Companion.build_voucher (verifies funder + roster sigs, drives card)
-//!     -> Relay.submit_voucher (decrypts, builds witnesses, generates proofs)
-//!     -> ClaimContract.claim
-//!
-//! - `AnvilHarness` spins up anvil and deploys the contract stack via
-//!   `forge script` (subprocess).
-//! - `Deployment` carries the resolved contract addresses.
-//! - `make_cohort` returns `(cards, m_pubs, pre_keys)` with auth-token
-//!   verification ON (production default).
-//! - `publish_round` builds + signs a header via `Funder::with_multisig`,
-//!   computes the per-recipient commitments, and drives the funder multisig
-//!   to call `RoundFactory.publishRound`. Returns the funder sig bytes so
-//!   downstream Companion builds can verify the on-chain header.
-//! - `build_claim_for_card` runs Companion + Relay end-to-end and returns
-//!   the on-chain ClaimBundle.
-//!
-//! Real / mock proof-backend selection happens via the `RDR_USE_MOCK_PROOFS`
-//! env var (see `proof_backend.rs`). The same env var controls the
-//! `USE_MOCK_VERIFIER` flag passed to the deploy script so the on-chain
-//! verifier matches the in-process backend.
+//! `RDR_USE_MOCK_PROOFS=1` deploys mock verifiers and proves with empty bytes
+//! (`proof_backend.rs`).
 
+// Not every test asserts a balance.
 #![allow(dead_code)]
 
 use std::{
-    path::PathBuf,
-    process::Command,
-    sync::Arc,
-    time::{
-        Duration,
-        Instant,
-        SystemTime,
-        UNIX_EPOCH,
+    fs,
+    path::{
+        Path,
+        PathBuf,
     },
+    process::Command,
 };
 
 use alloy::{
-    eips::Encodable2718,
-    network::{
-        EthereumWallet,
-        TransactionBuilder,
-    },
+    consensus::Transaction as _,
+    network::TransactionBuilder,
     node_bindings::{
         Anvil,
         AnvilInstance,
     },
     primitives::{
-        Address as AlloyAddress,
+        Address,
         B256,
         Bytes,
         U256,
-        keccak256,
     },
     providers::{
         DynProvider,
         Provider,
         ProviderBuilder,
     },
+    rpc::types::TransactionRequest,
     signers::local::PrivateKeySigner,
     sol,
+    sol_types::SolCall,
+    transports::{
+        RpcError,
+        TransportErrorKind,
+    },
 };
-use ark_bn254::Fr;
-use ark_ff::{
-    BigInteger,
-    PrimeField,
+use resilient_disbursement_rails::ports::proof::ProofBackend;
+use resilient_disbursement_rails_core::{
+    run::{
+        Call,
+        Deployment,
+        Prepared,
+        RESIDUAL_DESTINATION,
+        Receipt,
+        Run,
+        Witness,
+        owner_addresses,
+    },
+    scenario::{
+        ANVIL_OWNER_KEYS,
+        FUNDER_THRESHOLD,
+        GENESIS_TIMESTAMP,
+        Move,
+        Scenario,
+    },
+    trace::open,
 };
-use k256::ecdsa::SigningKey;
-use rand::{
-    RngExt,
-    SeedableRng,
-    rngs::StdRng,
-};
-use x25519_dalek::{
-    PublicKey as X25519PublicKey,
-    StaticSecret as X25519StaticSecret,
-};
-
-use resilient_disbursement_rails::{
-    adapters::{
-        direct_anon_transport::DirectAnonymousTransport,
-        direct_submission::DirectSubmission,
-        lean_imt_merkle::LeanImtMerkleStore,
-        software_smartcard::SoftwareSmartcard,
-    },
-    clock::MockClock,
-    companion::{
-        Companion,
-        types::{
-            HeaderBundle,
-            RelayDescriptor,
-            RelayRoster,
-        },
-    },
-    crypto::multisig::address_from_verifying_key,
-    error::{
-        CardError,
-        PoolError,
-    },
-    funder::Funder,
-    ports::{
-        anon_transport::AnonymousTransport,
-        merkle::MerkleStore,
-        proof::ProofBackend,
-        smartcard::Smartcard,
-        submission::Submission,
-    },
-    poseidon::{
-        fr_from_be_bytes,
-        pack_round_id,
-    },
-    registry::OperatorRegistry,
-    relay::{
-        Relay,
-        core::{
-            OnChainCohort,
-            OnChainPool,
-        },
-        types::KeyArchive,
-    },
-    smartcard::apdu::{
-        decode_export_key_response,
-        encode_export_key,
-        encode_generate_key,
-    },
-    types::{
-        Address as RdrAddress,
-        Bytes32,
-        ClaimWitness,
-        CohortMerklePath,
-        EcdsaSignature,
-        EncryptedVoucher,
-        PoolMerklePath,
-        PoolWithdrawWitness,
-        RoundHeader,
-        SecpPubkey,
-        SignedHeader,
-        U256Be,
-    },
+use trace_recorder::{
+    Header,
+    Recorder,
+    Step,
 };
 
 pub mod proof_backend;
-pub mod trace;
 
-use trace::{
-    Act,
-    Tracer,
+use proof_backend::{
+    TestBackend,
+    is_mock_mode,
 };
 
-// alloy bindings for the deployed contracts.
 sol! {
-    #[sol(rpc)]
     interface IRegistry {
         function publishCohort(uint256 root, uint256 size) external;
-        function currentVersion() external view returns (uint64);
-        function cohortRoot(uint64 version) external view returns (uint256);
-        function cohortSize(uint64 version) external view returns (uint256);
     }
 
-    #[sol(rpc)]
-    #[derive(Debug)]
     interface IRoundFactory {
         struct RoundHeader {
             uint256 roundId;
@@ -175,62 +98,22 @@ sol! {
             uint256 chainId;
         }
         function publishRound(RoundHeader calldata header, uint256[] calldata commitments) external;
-        event RoundPublished(
-            uint256 indexed roundId,
-            uint64 cohortVersion,
-            uint256 cohortRoot,
-            uint256 perRecipientAmount,
-            uint256 cohortSize,
-            address token,
-            uint64 closeTime,
-            address claimContractAddress,
-            uint256 chainId,
-            uint64 firstPoolLeafIndex,
-            bytes32 hHeader
-        );
     }
 
-    #[sol(rpc)]
     interface IClaimContract {
-        function claim(
-            bytes calldata claimProof,
-            uint256[10] calldata claimPublicInputs,
-            bytes calldata poolWithdrawProof,
-            uint256[5] calldata poolPublicInputs
-        ) external;
         function funderUnshieldResidual(uint256 roundId) external;
-        function nullifierConsumed(uint256 nullifier) external view returns (bool);
-        function nullifiersConsumedCount(uint256 roundId) external view returns (uint256);
-        function residualPaid(uint256 roundId) external view returns (bool);
-        event Claimed(
-            uint256 indexed roundId,
-            uint256 indexed claimNullifier,
-            address indexed destination,
-            uint256 amount,
-            address relaySubmitter
-        );
     }
 
-    #[sol(rpc)]
     interface IShieldedPool {
         function balance(address claimContract) external view returns (uint256);
-        function spentClaimNullifiers(uint256 nullifier) external view returns (bool);
-        function commitmentIndex(address claimContract, uint256 commitment) external view returns (uint256);
-        function subTreeRoot(address claimContract) external view returns (uint256);
-        function subTreeSize(address claimContract) external view returns (uint256);
-        function isKnownRoot(address claimContract, uint256 root) external view returns (bool);
-        function roundDeposit(address claimContract, uint256 roundId) external view returns (uint256);
-        function roundClaimed(address claimContract, uint256 roundId) external view returns (uint256);
     }
 
-    #[sol(rpc)]
     interface IMockERC20 {
         function mint(address to, uint256 amount) external;
         function approve(address spender, uint256 amount) external returns (bool);
         function balanceOf(address account) external view returns (uint256);
     }
 
-    #[sol(rpc)]
     interface IMultisig {
         function propose(address target, bytes calldata data) external returns (uint256);
         function confirm(uint256 proposalId) external;
@@ -239,1175 +122,590 @@ sol! {
     }
 }
 
-/// Anvil's default-prefunded test private keys (first 7 accounts). The
-/// derived addresses are exactly what `Multisig.sol` is constructed with by
-/// `Deploy.s.sol::_funderOwnersForChain()`.
-pub const ANVIL_OWNER_PKS: [&str; 7] = [
-    "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-    "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
-    "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",
-    "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6",
-    "0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a",
-    "0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba",
-    "0x92db14e403b83dfe3df233f83dfa3a0d7096f21ca9b0d6d6b8d88b2b4ec1564e",
-];
+/// When set, `Stage::play` writes the deployment and the post-setup chain state under
+/// this directory, for the wasm runner (`scripts/export.sh`).
+const EXPORTS: &str = "RDR_EXPORTS";
 
-/// Funder multisig threshold (matches `Multisig.sol::THRESHOLD`).
-pub const FUNDER_THRESHOLD: usize = 4;
+/// The round's residual becomes recoverable this long after its close time
+/// (`ClaimContract.RESIDUAL_TIMELOCK_SECONDS`).
+const RESIDUAL_TIMELOCK: u64 = 30 * 86_400;
 
-/// Anvil instance with the deployer wallet wired through alloy.
-pub struct AnvilHarness {
-    pub anvil: AnvilInstance,
-    pub endpoint: String,
-    pub deployer_pk: String,
-    pub deployer_addr: AlloyAddress,
-    pub provider: DynProvider,
-    /// Per-owner cached providers (one per anvil prefunded account).
-    /// Built once and reused so the alloy nonce filler remains
-    /// consistent across multiple txns from the same EOA.
-    pub owners: Vec<DynProvider>,
-    pub use_mock: bool,
-    pub chain_id: u64,
-    /// `funderResidualDestination`: anvil account 7, which plays no other role.
-    pub residual_destination: AlloyAddress,
-    pub trace: Tracer,
+pub fn project_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-impl AnvilHarness {
-    /// Spawn anvil with default chain id 31337.
-    pub fn start(use_mock: bool) -> Self {
-        Self::start_with_chain_id(use_mock, 31337)
-    }
+/// A fresh anvil node on a free port with the contracts deployed into it. Blocks
+/// start at `GENESIS_TIMESTAMP` and come one second apart, so every run builds the
+/// same chain.
+pub struct Chain {
+    anvil: AnvilInstance,
+    pub deployment: Deployment,
+}
 
-    /// Spawn anvil with an explicit chain id (for cross-chain replay tests).
-    pub fn start_with_chain_id(use_mock: bool, chain_id: u64) -> Self {
-        let anvil = Anvil::new().chain_id(chain_id).spawn();
-        let endpoint = anvil.endpoint();
-
-        let deployer_pk = ANVIL_OWNER_PKS[0].to_string();
-        let signer: PrivateKeySigner = deployer_pk.parse().unwrap();
-        let deployer_addr = signer.address();
-        let wallet = EthereumWallet::from(signer);
-
-        let provider = ProviderBuilder::new()
-            .with_simple_nonce_management()
-            .wallet(wallet)
-            .connect_http(anvil.endpoint_url())
-            .erased();
-
-        // Per-owner providers query nonces from chain each tx so the
-        // typed-`.send()` path and `submit_claim_from_owner`'s raw-tx
-        // submission stay in sync on shared EOAs.
-        let owners: Vec<DynProvider> = ANVIL_OWNER_PKS
-            .iter()
-            .map(|pk| {
-                let signer: PrivateKeySigner = pk.parse().unwrap();
-                let wallet = EthereumWallet::from(signer);
-                ProviderBuilder::new()
-                    .with_simple_nonce_management()
-                    .wallet(wallet)
-                    .connect_http(anvil.endpoint_url())
-                    .erased()
-            })
-            .collect();
-
-        let residual_destination = anvil.addresses()[7];
-        Self {
-            anvil,
-            endpoint,
-            deployer_pk,
-            deployer_addr,
-            provider,
-            owners,
-            use_mock,
-            chain_id,
-            residual_destination,
-            trace: Tracer::default(),
-        }
-    }
-
-    /// Get a provider for one of the seven anvil owner accounts.
-    pub fn owner_provider(&self, idx: usize) -> DynProvider {
-        self.owners[idx].clone()
-    }
-
-    /// The address of one of the seven anvil owner accounts.
-    pub fn owner_address(&self, idx: usize) -> AlloyAddress {
-        self.anvil.addresses()[idx]
-    }
-
-    /// Run `forge script Deploy.s.sol --broadcast` and parse the resulting
-    /// addresses out of the script's stdout. The script also writes
-    /// addresses back into `deployments.toml`; we restore the original file
-    /// after running so we don't perturb the developer's working copy.
-    pub fn deploy_all(&self) -> Deployment {
-        let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let deployments_path = project_root.join("deployments.toml");
-        let original =
-            std::fs::read_to_string(&deployments_path).expect("read deployments.toml");
-
-        let use_mock = if self.use_mock { "true" } else { "false" };
-
+impl Chain {
+    /// Runs `Deploy.s.sol` from anvil account 0, which also governs and operates the
+    /// registry, with real or mock verifiers. The script rewrites the tracked
+    /// `deployments.toml`, which is restored afterwards, also on panic.
+    pub async fn spawn(mock: bool) -> Self {
+        let anvil = Anvil::new()
+            .args(["--timestamp", &GENESIS_TIMESTAMP.to_string()])
+            .spawn();
+        DynProvider::new(ProviderBuilder::new().connect_http(anvil.endpoint_url()))
+            .raw_request::<_, ()>("anvil_setBlockTimestampInterval".into(), (1,))
+            .await
+            .expect("fixed block times");
+        let root = project_root();
+        let _restore = Restore::new(root.join("deployments.toml"));
+        let operator = owner_addresses()[0];
         let output = Command::new("forge")
             .args([
                 "script",
                 "contracts/script/Deploy.s.sol:Deploy",
                 "--rpc-url",
-                &self.endpoint,
+                &anvil.endpoint(),
                 "--private-key",
-                &self.deployer_pk,
+                ANVIL_OWNER_KEYS[0],
                 "--broadcast",
+                // One transaction per block, so the deploy takes the same blocks on
+                // every run.
+                "--slow",
             ])
-            // Config-resolved env vars: deployer is governance for tests.
-            .env("USE_MOCK_VERIFIER", use_mock)
-            .env("GOVERNANCE", self.deployer_addr.to_string())
-            .env("OPERATOR_KEY", self.deployer_addr.to_string())
-            .env(
-                "FUNDER_RESIDUAL_DESTINATION",
-                self.residual_destination.to_string(),
-            )
-            // Stub-out unused chains so Config's eager env resolution doesn't
-            // error.
+            .env("USE_MOCK_VERIFIER", mock.to_string())
+            .env("GOVERNANCE", operator.to_string())
+            .env("OPERATOR_KEY", operator.to_string())
+            .env("FUNDER_RESIDUAL_DESTINATION", RESIDUAL_DESTINATION.to_string())
+            // Config resolves every chain's variables eagerly.
             .env("SEPOLIA_RPC_URL", "http://localhost:8545")
-            .env("CLAIM_VERIFIER_ADDRESS", AlloyAddress::ZERO.to_string())
-            .env(
-                "WITHDRAW_VERIFIER_ADDRESS",
-                AlloyAddress::ZERO.to_string(),
-            )
-            .current_dir(&project_root)
+            .env("CLAIM_VERIFIER_ADDRESS", Address::ZERO.to_string())
+            .env("WITHDRAW_VERIFIER_ADDRESS", Address::ZERO.to_string())
+            .current_dir(&root)
             .output()
             .expect("spawn forge script");
-
-        // Always restore the file before unwrapping the result.
-        std::fs::write(&deployments_path, &original).expect("restore deployments.toml");
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !output.status.success() {
-            panic!("forge script failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}");
-        }
-
-        let blob = format!("{stdout}\n{stderr}");
-
-        Deployment {
-            mock_token: parse_addr(&blob, "MockERC20:"),
-            multisig: parse_addr(&blob, "Multisig (funder):"),
-            composite_verifier: parse_addr(&blob, "CompositeVerifier:"),
-            registry: parse_addr(&blob, "Registry:"),
-            claim_contract: parse_addr(&blob, "ClaimContract:"),
-            pool: parse_addr(&blob, "ShieldedPool:"),
-            factory: parse_addr(&blob, "RoundFactory:"),
-        }
-    }
-}
-
-fn parse_addr(blob: &str, label: &str) -> AlloyAddress {
-    for line in blob.lines() {
-        if let Some(rest) = line.trim().strip_prefix(label) {
-            if let Ok(a) = rest.trim().parse::<AlloyAddress>() {
-                return a;
-            }
-        }
-    }
-    panic!("Could not parse address `{label}` from forge output:\n{blob}");
-}
-
-/// Resolved on-chain addresses.
-#[derive(Debug, Clone, Copy)]
-pub struct Deployment {
-    pub registry: AlloyAddress,
-    pub multisig: AlloyAddress,
-    pub composite_verifier: AlloyAddress,
-    pub pool: AlloyAddress,
-    pub claim_contract: AlloyAddress,
-    pub factory: AlloyAddress,
-    pub mock_token: AlloyAddress,
-}
-
-/// Generate `n` `SoftwareSmartcard` instances with auth-token verification
-/// ENABLED (production default) and a deterministic per-card pre-key.
-/// Returns `(cards, m_pubs, pre_keys)` in cohort-position order.
-pub fn make_cohort(n: usize) -> (Vec<SoftwareSmartcard>, Vec<SecpPubkey>, Vec<Bytes32>) {
-    let mut cards = Vec::with_capacity(n);
-    let mut m_pubs = Vec::with_capacity(n);
-    let mut pre_keys = Vec::with_capacity(n);
-    for i in 0..n {
-        // Deterministic pre-key per card: zero-padded big-endian u64 in the
-        // low 8 bytes. Reproducible across runs.
-        let mut pk = [0u8; 32];
-        pk[24..].copy_from_slice(&(i as u64).to_be_bytes());
-        let mut card = SoftwareSmartcard::new(Some(pk), true);
-        card.transmit(&encode_generate_key()).unwrap();
-        let m = decode_export_key_response(&card.transmit(&encode_export_key()).unwrap())
-            .unwrap();
-        cards.push(card);
-        m_pubs.push(m);
-        pre_keys.push(pk);
-    }
-    (cards, m_pubs, pre_keys)
-}
-
-/// Off-chain side: enroll all `m_pubs` into a fresh OperatorRegistry, build
-/// the cohort tree, return `(reg, cohort_root_be, cohort_root_fr)`.
-pub fn build_cohort_tree(
-    m_pubs: &[SecpPubkey],
-) -> (OperatorRegistry<LeanImtMerkleStore>, Bytes32, Fr) {
-    let mut reg = OperatorRegistry::new(LeanImtMerkleStore::new());
-    for (i, m) in m_pubs.iter().enumerate() {
-        let mut id = [0u8; 32];
-        id[24..32].copy_from_slice(&(i as u64).to_be_bytes());
-        reg.enroll(id, *m).unwrap();
-    }
-    reg.rebuild_tree();
-    let root_fr = reg.tree.root().expect("cohort root");
-    let root_be = fr_to_be_bytes(&root_fr);
-    (reg, root_be, root_fr)
-}
-
-/// On-chain side: register the cohort with the deployed Registry contract.
-pub async fn publish_cohort_on_chain(
-    harness: &AnvilHarness,
-    registry_addr: AlloyAddress,
-    cohort_root_fr: Fr,
-    m_pubs: &[SecpPubkey],
-) -> u64 {
-    let registry = IRegistry::new(registry_addr, &harness.provider);
-
-    let root_u256 = fr_to_u256(cohort_root_fr);
-    let size_u256 = U256::from(m_pubs.len() as u64);
-    registry
-        .publishCohort(root_u256, size_u256)
-        .send()
-        .await
-        .expect("publishCohort send")
-        .get_receipt()
-        .await
-        .expect("publishCohort receipt");
-    harness.trace.record(Act::PublishCohort).await;
-
-    registry
-        .currentVersion()
-        .call()
-        .await
-        .expect("currentVersion call")
-}
-
-/// Mint `amount` of MockERC20 to `to`.
-pub async fn mint_token(
-    provider: &DynProvider,
-    token: AlloyAddress,
-    to: AlloyAddress,
-    amount: U256,
-) {
-    IMockERC20::new(token, provider)
-        .mint(to, amount)
-        .send()
-        .await
-        .expect("mint send")
-        .get_receipt()
-        .await
-        .expect("mint receipt");
-}
-
-/// Approve `spender` to draw `amount` of `token` from the `provider`'s
-/// signer.
-pub async fn approve_token(
-    provider: &DynProvider,
-    token: AlloyAddress,
-    spender: AlloyAddress,
-    amount: U256,
-) {
-    IMockERC20::new(token, provider)
-        .approve(spender, amount)
-        .send()
-        .await
-        .expect("approve send")
-        .get_receipt()
-        .await
-        .expect("approve receipt");
-}
-
-/// Build `SigningKey`s for the first `FUNDER_THRESHOLD` (= 4) anvil owners.
-/// These are the four signers used to drive the funder multisig.
-pub fn build_funder_multisig_signers() -> Vec<SigningKey> {
-    ANVIL_OWNER_PKS
-        .iter()
-        .take(FUNDER_THRESHOLD)
-        .map(|pk| {
-            let bytes = hex::decode(&pk[2..]).expect("decode anvil pk hex");
-            SigningKey::from_bytes(bytes.as_slice().into())
-                .expect("anvil pk -> SigningKey")
-        })
-        .collect()
-}
-
-/// Derive RDR addresses from each of the seven anvil owner private keys.
-/// Matches the on-chain `Multisig.sol` owner set deployed by
-/// `Deploy.s.sol::_funderOwnersForChain()`.
-pub fn build_funder_owners() -> Vec<RdrAddress> {
-    ANVIL_OWNER_PKS
-        .iter()
-        .map(|pk| {
-            let bytes = hex::decode(&pk[2..]).expect("decode anvil pk hex");
-            let sk = SigningKey::from_bytes(bytes.as_slice().into())
-                .expect("anvil pk -> SigningKey");
-            address_from_verifying_key(sk.verifying_key())
-        })
-        .collect()
-}
-
-/// Construct a production-shaped Funder bound to the deployed Multisig
-/// (4-of-7) and ClaimContract.
-pub fn build_funder_with_multisig(
-    deployment: &Deployment,
-    harness: &AnvilHarness,
-) -> Funder {
-    Funder::with_multisig(
-        build_funder_multisig_signers(),
-        build_funder_owners(),
-        FUNDER_THRESHOLD,
-        address_to_rdr(deployment.multisig),
-        address_to_rdr(deployment.claim_contract),
-        address_to_rdr(harness.residual_destination),
-    )
-    .expect("Funder::with_multisig")
-}
-
-/// Build a single-relay roster signed by the funder multisig.
-pub fn build_signed_relay_roster(
-    funder: &Funder,
-    relay_pubkey: &X25519PublicKey,
-    signed_at_unix: u64,
-) -> RelayRoster {
-    let mut roster = RelayRoster {
-        relays: vec![RelayDescriptor {
-            relay_id: [0x77; 32],
-            static_pub_x25519: *relay_pubkey.as_bytes(),
-            rotation_epoch: 0,
-        }],
-        signed_at_unix,
-        signature: Vec::new(),
-    };
-    roster.signature = funder.sign_roster(&roster).expect("Funder::sign_roster");
-    roster
-}
-
-/// Wall-clock unix-seconds. Anvil's block.timestamp tracks the host clock,
-/// so harness state and tests share this notion of "now".
-pub fn harness_now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system time before unix epoch")
-        .as_secs()
-}
-
-/// Build a round header, compute per-recipient commitments, mint and
-/// approve the funder multisig to draw, then drive the multisig
-/// propose/confirm/execute calling `RoundFactory.publishRound` with a real
-/// 4-of-7 funder signature on `H_header`.
-///
-/// Returns `(header, commitments, funder_sig)`. `funder_sig` is the
-/// multisig wire-format bytes that the on-chain factory recorded into the
-/// `RoundPublished` event; the Companion verifies it off-chain when
-/// building a voucher.
-pub async fn publish_round(
-    harness: &AnvilHarness,
-    deployment: &Deployment,
-    cohort_version: u64,
-    cohort_root_be: Bytes32,
-    cohort_size: u64,
-    per_recipient_amount: U256Be,
-    close_time: u64,
-    chain_id: U256Be,
-    round_id: Bytes32,
-    m_pubs: &[SecpPubkey],
-) -> (RoundHeader, Vec<Bytes32>, Vec<u8>) {
-    let token_rdr = address_to_rdr(deployment.mock_token);
-    let funder = build_funder_with_multisig(deployment, harness);
-
-    let header = funder.build_round_header(
-        round_id,
-        cohort_version,
-        cohort_root_be,
-        per_recipient_amount,
-        cohort_size,
-        token_rdr,
-        close_time,
-        chain_id,
-    );
-
-    let commitments = funder
-        .compute_round_commitments(&header, m_pubs)
-        .expect("compute commitments");
-
-    let funder_sig = funder
-        .sign_round_header(&header)
-        .expect("Funder::sign_round_header");
-
-    let total = u256_be_to_alloy(&per_recipient_amount) * U256::from(cohort_size);
-
-    // Mint to the multisig (which acts as the funder) and have the multisig
-    // approve the factory.
-    mint_token(
-        &harness.provider,
-        deployment.mock_token,
-        deployment.multisig,
-        total,
-    )
-    .await;
-    multisig_call_token_approve(harness, deployment, total).await;
-    harness.trace.record(Act::Fund).await;
-
-    publish_round_via_multisig(harness, deployment, &header, &commitments).await;
-    harness
-        .trace
-        .record(Act::PublishRound {
-            header: &header,
-            commitments: &commitments,
-        })
-        .await;
-
-    (header, commitments, funder_sig)
-}
-
-/// 4-of-7 multisig: propose `MockERC20.approve(factory, amount)`, confirm
-/// from 4 owners, execute.
-async fn multisig_call_token_approve(
-    harness: &AnvilHarness,
-    deployment: &Deployment,
-    amount: U256,
-) {
-    let owner0 = harness.owner_provider(0);
-    let token = IMockERC20::new(deployment.mock_token, &owner0);
-    let approve_calldata = token.approve(deployment.factory, amount).calldata().clone();
-
-    multisig_propose_confirm_execute(
-        harness,
-        deployment.multisig,
-        deployment.mock_token,
-        approve_calldata,
-    )
-    .await;
-}
-
-/// Drive the funder multisig: propose + 4 confirmations + execute calling
-/// `RoundFactory.publishRound`. The factory authorizes via
-/// `msg.sender == funderMultisig`; the funder ECDSA signature on `H_header`
-/// is delivered out-of-band to companion devices, not threaded through the
-/// factory.
-async fn publish_round_via_multisig(
-    harness: &AnvilHarness,
-    deployment: &Deployment,
-    header: &RoundHeader,
-    commitments: &[Bytes32],
-) {
-    let header_sol = round_header_sol(header);
-    let commitments_u256: Vec<U256> =
-        commitments.iter().map(|c| u256_be_from_bytes(c)).collect();
-
-    let owner0 = harness.owner_provider(0);
-    let factory = IRoundFactory::new(deployment.factory, &owner0);
-    let publish_calldata = factory
-        .publishRound(header_sol, commitments_u256)
-        .calldata()
-        .clone();
-
-    multisig_propose_confirm_execute(
-        harness,
-        deployment.multisig,
-        deployment.factory,
-        publish_calldata,
-    )
-    .await;
-}
-
-/// Propose, gather 4 confirmations, then execute and return the
-/// post-execute receipt without asserting status. Caller decides what to
-/// do with success vs. revert. Useful for negative tests that expect
-/// `Multisig.execute` to revert because the inner call reverts.
-pub async fn multisig_propose_confirm_try_execute(
-    harness: &AnvilHarness,
-    multisig: AlloyAddress,
-    target: AlloyAddress,
-    calldata: Bytes,
-) -> Result<alloy::rpc::types::TransactionReceipt, alloy::contract::Error> {
-    let owner0 = harness.owner_provider(0);
-
-    let proposal_id = IMultisig::new(multisig, &owner0)
-        .proposalCount()
-        .call()
-        .await
-        .expect("proposalCount call");
-
-    let r = IMultisig::new(multisig, &owner0)
-        .propose(target, calldata)
-        .send()
-        .await
-        .expect("propose send")
-        .get_receipt()
-        .await
-        .expect("propose receipt");
-    assert!(r.status(), "Multisig.propose reverted");
-
-    for i in 0..4 {
-        let p = harness.owner_provider(i);
-        let cr = IMultisig::new(multisig, &p)
-            .confirm(proposal_id)
-            .send()
-            .await
-            .expect("confirm send")
-            .get_receipt()
-            .await
-            .expect("confirm receipt");
-        assert!(cr.status(), "Multisig.confirm reverted (owner {i})");
-    }
-
-    let exec = IMultisig::new(multisig, &owner0)
-        .execute(proposal_id)
-        .send()
-        .await?;
-    Ok(exec.get_receipt().await.expect("execute receipt"))
-}
-
-/// Propose, gather 4 confirmations from owners 0..4, execute.
-pub async fn multisig_propose_confirm_execute(
-    harness: &AnvilHarness,
-    multisig: AlloyAddress,
-    target: AlloyAddress,
-    calldata: Bytes,
-) {
-    let owner0 = harness.owner_provider(0);
-
-    // Get the next proposal id BEFORE proposing.
-    let proposal_id = IMultisig::new(multisig, &owner0)
-        .proposalCount()
-        .call()
-        .await
-        .expect("proposalCount call");
-
-    let r = IMultisig::new(multisig, &owner0)
-        .propose(target, calldata)
-        .send()
-        .await
-        .expect("propose send")
-        .get_receipt()
-        .await
-        .expect("propose receipt");
-    assert!(r.status(), "Multisig.propose reverted");
-
-    for i in 0..4 {
-        let p = harness.owner_provider(i);
-        let cr = IMultisig::new(multisig, &p)
-            .confirm(proposal_id)
-            .send()
-            .await
-            .expect("confirm send")
-            .get_receipt()
-            .await
-            .expect("confirm receipt");
-        assert!(cr.status(), "Multisig.confirm reverted (owner {i})");
-    }
-
-    let er = IMultisig::new(multisig, &owner0)
-        .execute(proposal_id)
-        .send()
-        .await
-        .expect("execute send")
-        .get_receipt()
-        .await
-        .expect("execute receipt");
-    assert!(er.status(), "Multisig.execute reverted");
-}
-
-pub fn address_to_rdr(a: AlloyAddress) -> RdrAddress {
-    let mut out = [0u8; 20];
-    out.copy_from_slice(a.as_slice());
-    out
-}
-
-pub fn address_from_rdr(a: RdrAddress) -> AlloyAddress {
-    AlloyAddress::from_slice(&a)
-}
-
-pub fn fr_to_be_bytes(fr: &Fr) -> Bytes32 {
-    let bigint = fr.into_bigint();
-    let le = bigint.to_bytes_le();
-    let mut be = [0u8; 32];
-    for i in 0..32 {
-        be[i] = le[31 - i];
-    }
-    be
-}
-
-pub fn fr_to_u256(fr: Fr) -> U256 {
-    let bigint = fr.into_bigint();
-    let le = bigint.to_bytes_le();
-    U256::from_le_slice(&le)
-}
-
-pub fn u256_be_to_alloy(v: &U256Be) -> U256 {
-    U256::from_be_slice(v.as_bytes())
-}
-
-pub fn u256_be_from_bytes(b: &Bytes32) -> U256 {
-    U256::from_be_slice(b)
-}
-
-pub fn round_header_sol(h: &RoundHeader) -> IRoundFactory::RoundHeader {
-    IRoundFactory::RoundHeader {
-        roundId: U256::from_be_slice(&h.round_id),
-        cohortVersion: h.cohort_version,
-        cohortRoot: U256::from_be_slice(&h.cohort_root),
-        perRecipientAmount: U256::from_be_slice(h.per_recipient_amount.as_bytes()),
-        cohortSize: U256::from(h.cohort_size),
-        token: address_from_rdr(h.token),
-        closeTime: h.close_time,
-        claimContractAddress: address_from_rdr(h.claim_contract_address),
-        chainId: U256::from_be_slice(h.chain_id.as_bytes()),
-    }
-}
-
-pub fn round_id_from_u64(v: u64) -> Bytes32 {
-    let mut id = [0u8; 32];
-    id[24..32].copy_from_slice(&v.to_be_bytes());
-    id
-}
-
-pub fn destination_from_dpk(dpk: &SecpPubkey) -> AlloyAddress {
-    let mut buf = [0u8; 64];
-    buf[..32].copy_from_slice(&dpk.x);
-    buf[32..].copy_from_slice(&dpk.y);
-    let h: B256 = keccak256(buf);
-    let mut a = [0u8; 20];
-    a.copy_from_slice(&h.as_slice()[12..]);
-    AlloyAddress::from_slice(&a)
-}
-
-pub fn random_round_id(seed: u64) -> Bytes32 {
-    let mut rng = StdRng::seed_from_u64(seed);
-    let mut id = [0u8; 32];
-    rng.fill(&mut id);
-    id
-}
-
-/// Build the off-chain pool sub-tree for the given commitments (in
-/// cohort-position order). Returns the populated tree.
-pub fn build_pool_tree(commitments: &[Bytes32]) -> LeanImtMerkleStore {
-    let mut tree = LeanImtMerkleStore::new();
-    for c in commitments {
-        tree.insert(fr_from_be_bytes(c));
-    }
-    tree
-}
-
-// -----------------------------------------------------------------------
-// Companion <-> Card ownership glue.
-//
-// `Companion::new(card, ...)` consumes the smartcard by value because in
-// production the card is opened/closed for the lifetime of a voucher build.
-// In tests we want to reuse the same `SoftwareSmartcard` across multiple
-// `build_voucher` calls (e.g. `double_claim_rejected` builds two bundles
-// from card 0). `SoftwareSmartcard` does not derive Clone, so we wrap a
-// mutable borrow in a thin newtype that itself implements `Smartcard`.
-// `Companion<CardRefMut<'_>>` then owns the wrapper, and the underlying
-// card is borrowed only for the duration of `build_voucher`.
-// -----------------------------------------------------------------------
-struct CardRefMut<'a>(&'a mut SoftwareSmartcard);
-
-impl Smartcard for CardRefMut<'_> {
-    fn transmit(&mut self, apdu: &[u8]) -> Result<Vec<u8>, CardError> {
-        self.0.transmit(apdu)
-    }
-}
-
-/// Borrowing wrapper that lets `Relay::new` accept a shared `ProofBackend`
-/// reference. `Relay` owns the prover by value but never needs to mutate
-/// it, so a thin `Send + Sync` newtype delegating to the borrowed backend
-/// is sufficient for tests.
-struct BackendRef<'a, P: ProofBackend>(&'a P);
-
-impl<P: ProofBackend> ProofBackend for BackendRef<'_, P> {
-    fn generate_claim_proof(
-        &self,
-        witness: &ClaimWitness,
-    ) -> Result<Vec<u8>, resilient_disbursement_rails::error::ProofError> {
-        self.0.generate_claim_proof(witness)
-    }
-    fn generate_pool_withdraw_proof(
-        &self,
-        witness: &PoolWithdrawWitness,
-    ) -> Result<Vec<u8>, resilient_disbursement_rails::error::ProofError> {
-        self.0.generate_pool_withdraw_proof(witness)
-    }
-}
-
-// -----------------------------------------------------------------------
-// Snapshot adapters: trivial OnChainPool / OnChainCohort backed by
-// pre-built LeanIMT trees + the pre-built commitment list. Since
-// `LeanImtMerkleStore` is not `Clone`, snapshots are constructed by
-// rebuilding the tree from the leaves the caller already has.
-// -----------------------------------------------------------------------
-
-/// In-memory `OnChainPool` snapshot. Mirrors the post-publishRound state
-/// of the deployed `ShieldedPool` for a single claim contract.
-pub struct SnapshotPool {
-    commitments: Vec<Bytes32>,
-    tree: LeanImtMerkleStore,
-    claim_contract: RdrAddress,
-}
-
-impl SnapshotPool {
-    pub fn new(commitments: Vec<Bytes32>, claim_contract: RdrAddress) -> Self {
-        let tree = build_pool_tree(&commitments);
+        let printed = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "forge script failed:\n{printed}");
+        let address = |label: &str| -> Address {
+            printed
+                .lines()
+                .find_map(|line| line.trim().strip_prefix(label)?.trim().parse().ok())
+                .unwrap_or_else(|| panic!("no `{label}` in the forge output:\n{printed}"))
+        };
         Self {
-            commitments,
-            tree,
-            claim_contract,
+            deployment: Deployment {
+                registry: address("Registry:"),
+                multisig: address("Multisig (funder):"),
+                pool: address("ShieldedPool:"),
+                claim_contract: address("ClaimContract:"),
+                factory: address("RoundFactory:"),
+                token: address("MockERC20:"),
+                operator,
+            },
+            anvil,
         }
     }
-}
 
-impl OnChainPool for SnapshotPool {
-    fn commitment_index(
-        &self,
-        claim_contract: &RdrAddress,
-        commitment: &Bytes32,
-    ) -> Result<Option<u64>, PoolError> {
-        if claim_contract != &self.claim_contract {
-            return Ok(None);
+    /// A read-only provider, for receipts, calldata and state.
+    pub fn provider(&self) -> DynProvider {
+        DynProvider::new(ProviderBuilder::new().connect_http(self.anvil.endpoint_url()))
+    }
+
+    /// A mined, successful transaction with its calldata, as the core takes it.
+    pub async fn receipt(&self, hash: B256) -> Receipt {
+        let provider = self.provider();
+        let receipt = provider
+            .get_transaction_receipt(hash)
+            .await
+            .expect("eth_getTransactionReceipt")
+            .expect("a mined transaction");
+        assert!(receipt.status(), "{hash} reverted");
+        let input = provider
+            .get_transaction_by_hash(hash)
+            .await
+            .expect("eth_getTransactionByHash")
+            .expect("a mined transaction")
+            .input()
+            .clone();
+        Receipt {
+            tx_hash: hash,
+            block_number: receipt.block_number.expect("a mined receipt"),
+            gas_used: receipt.gas_used,
+            from: receipt.from,
+            to: receipt.to.expect("a call, not a deployment"),
+            input,
+            logs: receipt
+                .inner
+                .logs()
+                .iter()
+                .map(|log| log.inner.clone())
+                .collect(),
         }
-        Ok(self
-            .commitments
+    }
+
+    /// Sends `call` from its anvil owner account. The wallet simulates it first and
+    /// does not send a call that would revert; that returns the revert data.
+    pub async fn send(&self, call: &Call) -> Result<Receipt, Bytes> {
+        let owner = owner_addresses()
             .iter()
-            .position(|c| c == commitment)
-            .map(|i| i as u64))
+            .position(|a| *a == call.from)
+            .expect("an anvil owner account");
+        let signer: PrivateKeySigner = ANVIL_OWNER_KEYS[owner].parse().expect("a key");
+        let wallet = ProviderBuilder::new()
+            .wallet(signer)
+            .connect_http(self.anvil.endpoint_url());
+        match wallet.send_transaction(request(call)).await {
+            Ok(pending) => {
+                let landed = pending.get_receipt().await.expect("a receipt");
+                Ok(self.receipt(landed.transaction_hash).await)
+            }
+            Err(error) => Err(revert(error)),
+        }
     }
 
-    fn sub_tree_root(&self, _claim_contract: &RdrAddress) -> Result<Bytes32, PoolError> {
-        let root = self
-            .tree
-            .root()
-            .ok_or_else(|| PoolError::Rpc("empty pool tree".to_string()))?;
-        Ok(fr_to_be_bytes(&root))
+    /// What `call` returns, or its revert data.
+    async fn read(&self, call: &Call) -> Result<Bytes, Bytes> {
+        self.provider().call(request(call)).await.map_err(revert)
     }
 
-    fn pool_merkle_path(
+    /// Runs the funder multisig's propose, 4 confirmations and execute for a call to
+    /// `to`. Returns the mined receipts, and the revert data of `execute` when its
+    /// simulation refused it, in which case it is never sent.
+    async fn multisig(
         &self,
-        _claim_contract: &RdrAddress,
-        leaf_index: u64,
-    ) -> Result<PoolMerklePath, PoolError> {
-        let p = self
-            .tree
-            .get_proof(leaf_index as usize)
-            .map_err(|e| PoolError::Rpc(format!("get_proof: {e:?}")))?;
-        Ok(PoolMerklePath {
-            siblings: p.siblings.iter().map(fr_to_be_bytes).collect(),
-            indices: p.indices.clone(),
-        })
+        to: Address,
+        data: Vec<u8>,
+    ) -> (Vec<Receipt>, Option<Bytes>) {
+        let owners = owner_addresses();
+        let call = |from: Address, data: Vec<u8>| Call {
+            from,
+            to: self.deployment.multisig,
+            data: data.into(),
+        };
+        let proposal = U256::from_be_slice(
+            &self
+                .read(&call(
+                    owners[0],
+                    IMultisig::proposalCountCall {}.abi_encode(),
+                ))
+                .await
+                .expect("proposalCount"),
+        );
+        let mut mined = Vec::new();
+        let propose = IMultisig::proposeCall {
+            target: to,
+            data: data.into(),
+        };
+        let confirm = IMultisig::confirmCall {
+            proposalId: proposal,
+        };
+        for (from, data) in std::iter::once((owners[0], propose.abi_encode())).chain(
+            owners[..FUNDER_THRESHOLD]
+                .iter()
+                .map(|owner| (*owner, confirm.abi_encode())),
+        ) {
+            mined.push(
+                self.send(&call(from, data))
+                    .await
+                    .expect("the owners propose and confirm"),
+            );
+        }
+        let execute = IMultisig::executeCall {
+            proposalId: proposal,
+        };
+        match self.send(&call(owners[0], execute.abi_encode())).await {
+            Ok(receipt) => {
+                mined.push(receipt);
+                (mined, None)
+            }
+            Err(revert) => (mined, Some(revert)),
+        }
     }
 }
 
-/// In-memory `OnChainCohort` snapshot for a single registered cohort
-/// version. The version parameter is ignored on lookup because tests work
-/// with a single version per scenario.
-pub struct SnapshotCohort {
-    tree: LeanImtMerkleStore,
-    cohort_root_be: Bytes32,
+fn request(call: &Call) -> TransactionRequest {
+    TransactionRequest::default()
+        .with_from(call.from)
+        .with_to(call.to)
+        .with_input(call.data.clone())
 }
 
-impl SnapshotCohort {
-    /// Rebuild the cohort tree from `m_pubs` to mirror the
-    /// `OperatorRegistry` state. `cohort_root_be` is captured separately
-    /// so callers can serve the published header's root regardless of
-    /// what the rebuilt tree's root computes to (they should agree, but
-    /// asserting that is a registry concern, not a snapshot concern).
-    pub fn new(m_pubs: &[SecpPubkey], cohort_root_be: Bytes32) -> Self {
-        let (reg, _, _) = build_cohort_tree(m_pubs);
+fn revert(error: RpcError<TransportErrorKind>) -> Bytes {
+    error
+        .as_error_resp()
+        .and_then(|e| e.as_revert_data())
+        .unwrap_or_else(|| panic!("not a revert: {error}"))
+}
+
+/// Puts back a file the deploy script rewrites.
+struct Restore {
+    path: PathBuf,
+    original: Vec<u8>,
+}
+
+impl Restore {
+    fn new(path: PathBuf) -> Self {
+        let original = fs::read(&path).expect("read deployments.toml");
+        Self { path, original }
+    }
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        if let Err(e) = fs::write(&self.path, &self.original) {
+            eprintln!("could not restore {}: {e}", self.path.display());
+        }
+    }
+}
+
+/// A deployed stack, a prover and the run every call is recorded into.
+pub struct Stage {
+    pub chain: Chain,
+    prover: TestBackend,
+    pub run: Run,
+}
+
+impl Stage {
+    /// Deploys, records the scenario's setup, exports the state it left when
+    /// `RDR_EXPORTS` is set, then plays every move. Under mock proofs a scenario
+    /// whose refusal comes from the real prover is not played: `None`.
+    pub async fn play(scenario: &'static Scenario) -> Option<Self> {
+        let mock = is_mock_mode();
+        if mock && scenario.differs_under_mock {
+            println!("{}: needs the real prover, skipped", scenario.name);
+            return None;
+        }
+        let mut stage = Self::setup(scenario, mock).await;
+        stage.export().await;
+        for step in scenario.moves {
+            stage.step(step).await;
+        }
+        Some(stage)
+    }
+
+    /// The registry operator publishes the cohort; the operator mints the round's
+    /// money to the funder multisig, which approves the factory; the multisig
+    /// publishes the round.
+    async fn setup(scenario: &'static Scenario, mock: bool) -> Self {
+        let chain = Chain::spawn(mock).await;
+        let dep = chain.deployment;
+        let mut run = Run::new(scenario, dep, mock);
+        let header = run.round_header().clone();
+        let per_recipient = U256::from_be_bytes(*header.per_recipient_amount.as_bytes());
+
+        let publish = IRegistry::publishCohortCall {
+            root: U256::from_be_bytes(header.cohort_root),
+            size: U256::from(header.cohort_size),
+        };
+        let published = chain
+            .send(&Call {
+                from: dep.operator,
+                to: dep.registry,
+                data: publish.abi_encode().into(),
+            })
+            .await
+            .expect("publishCohort");
+        run.publish_cohort(&[published]);
+
+        let total = per_recipient * U256::from(header.cohort_size);
+        let mint = IMockERC20::mintCall {
+            to: dep.multisig,
+            amount: total,
+        };
+        let minted = chain
+            .send(&Call {
+                from: dep.operator,
+                to: dep.token,
+                data: mint.abi_encode().into(),
+            })
+            .await
+            .expect("mint");
+        let approve = IMockERC20::approveCall {
+            spender: dep.factory,
+            amount: total,
+        };
+        let (approved, refused) = chain.multisig(dep.token, approve.abi_encode()).await;
+        assert!(refused.is_none(), "the multisig approves the factory");
+        run.fund(&[vec![minted], approved].concat());
+
+        let round = IRoundFactory::publishRoundCall {
+            header: IRoundFactory::RoundHeader {
+                roundId: U256::from_be_bytes(header.round_id),
+                cohortVersion: header.cohort_version,
+                cohortRoot: U256::from_be_bytes(header.cohort_root),
+                perRecipientAmount: per_recipient,
+                cohortSize: U256::from(header.cohort_size),
+                token: header.token.into(),
+                closeTime: header.close_time,
+                claimContractAddress: header.claim_contract_address.into(),
+                chainId: U256::from_be_bytes(*header.chain_id.as_bytes()),
+            },
+            commitments: run
+                .commitments()
+                .iter()
+                .map(|c| U256::from_be_bytes(*c))
+                .collect(),
+        };
+        let (published, refused) = chain.multisig(dep.factory, round.abi_encode()).await;
+        assert!(refused.is_none(), "the multisig publishes the round");
+        run.publish_round(&published);
+
         Self {
-            tree: reg.tree,
-            cohort_root_be,
+            chain,
+            prover: TestBackend::from_env(),
+            run,
         }
     }
 
-    /// Construct from raw `m_packed` field-element leaves. Used by
-    /// negative tests that synthesize attacker cohorts (a single rogue
-    /// `M`).
-    pub fn from_m_packed(m_packed_leaves: &[Fr], cohort_root_be: Bytes32) -> Self {
-        let mut tree = LeanImtMerkleStore::new();
-        for leaf in m_packed_leaves {
-            tree.insert(*leaf);
+    /// Writes `state/<scenario>.json`, the chain as setup left it, which the wasm
+    /// runner loads before it plays the moves; `deployment.json`, which `Run::resume` takes;
+    /// and each contract's ABI and linked code.
+    async fn export(&self) {
+        let Some(dir) = std::env::var_os(EXPORTS).map(PathBuf::from) else {
+            return;
+        };
+        let provider = self.chain.provider();
+        let dep = self.chain.deployment;
+        let contracts = dir.join("contracts");
+        fs::create_dir_all(&contracts).expect("create the contracts directory");
+        for (name, address) in [
+            ("ClaimContract", dep.claim_contract),
+            ("ShieldedPool", dep.pool),
+            ("Registry", dep.registry),
+            ("RoundFactory", dep.factory),
+            ("Multisig", dep.multisig),
+            ("MockERC20", dep.token),
+        ] {
+            let artifact =
+                project_root().join(format!("contracts/out/{name}.sol/{name}.json"));
+            let artifact: serde_json::Value =
+                serde_json::from_slice(&fs::read(artifact).expect("a forge artifact"))
+                    .expect("JSON");
+            let code = provider.get_code_at(address).await.expect("eth_getCode");
+            let exported = serde_json::json!({
+                "abi": artifact["abi"],
+                "deployedBytecode": code,
+            });
+            fs::write(contracts.join(format!("{name}.json")), exported.to_string())
+                .expect("write the contract");
         }
-        Self {
-            tree,
-            cohort_root_be,
+        let dump: String = provider
+            .raw_request("anvil_dumpState".into(), ())
+            .await
+            .expect("anvil_dumpState");
+        let gzip = hex::decode(dump.trim_start_matches("0x")).expect("hex");
+        let mut state: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_reader(flate2::read::GzDecoder::new(&gzip[..]))
+                .expect("gzipped JSON");
+        // The wasm runner loads the accounts; the block and transaction history is most of
+        // the dump.
+        state.retain(|key, _| {
+            matches!(key.as_str(), "block" | "accounts" | "best_block_number")
+        });
+        let states = dir.join("state");
+        fs::create_dir_all(&states).expect("create the state directory");
+        fs::write(
+            states.join(format!("{}.json", self.run.scenario().name)),
+            serde_json::to_string(&state).expect("serialize"),
+        )
+        .expect("write the state");
+        fs::write(
+            dir.join("deployment.json"),
+            serde_json::to_string_pretty(&dep).expect("serialize"),
+        )
+        .expect("write the deployment");
+    }
+
+    /// Plays one move: hands a voucher over, or proves and sends a claim, and records
+    /// the outcome.
+    async fn step(&mut self, step: &Move<'_>) {
+        if let Move::Recover { late } = *step {
+            return self.recover(late).await;
         }
-    }
-}
-
-impl OnChainCohort for SnapshotCohort {
-    fn cohort_root(&self, _cohort_version: u64) -> Result<Bytes32, PoolError> {
-        Ok(self.cohort_root_be)
-    }
-
-    fn cohort_merkle_path(
-        &self,
-        _cohort_version: u64,
-        cohort_position: u64,
-    ) -> Result<CohortMerklePath, PoolError> {
-        let p = self
-            .tree
-            .get_proof(cohort_position as usize)
-            .map_err(|e| PoolError::Rpc(format!("get_proof: {e:?}")))?;
-        Ok(CohortMerklePath {
-            siblings: p.siblings.iter().map(fr_to_be_bytes).collect(),
-            indices: p.indices.clone(),
-        })
-    }
-}
-
-/// Bundle of artifacts produced by the in-test "relay": signed voucher
-/// data + proofs + the public-input arrays expected by the claim contract.
-pub struct ClaimBundle {
-    pub claim_proof: Vec<u8>,
-    pub pool_proof: Vec<u8>,
-    pub claim_public_inputs: [U256; 10],
-    pub pool_public_inputs: [U256; 5],
-    pub claim_witness: ClaimWitness,
-    pub pool_witness: PoolWithdrawWitness,
-    pub destination: AlloyAddress,
-    pub claim_nullifier: U256,
-    pub m_pub: SecpPubkey,
-    pub derived_pub: SecpPubkey,
-    pub signature: EcdsaSignature,
-    /// The sealed voucher the relay opened to build this claim.
-    pub envelope: EncryptedVoucher,
-}
-
-/// The relay opened the voucher but could not build a claim from it.
-pub struct ProverRefusal {
-    pub envelope: EncryptedVoucher,
-    pub error: String,
-}
-
-/// Per-claim assembly through the production-shaped path:
-///   1. Companion verifies the funder's `H_header` + roster signatures,
-///      drives the card's SIGN_VOUCHER, encrypts the voucher.
-///   2. Relay decrypts, looks up `commitmentIndex` via `SnapshotPool`,
-///      builds witnesses, and generates both proofs.
-/// The relay's EOA address (`relay_submitter`) MUST equal `msg.sender`
-/// when the test submits the resulting `claim()` tx.
-#[allow(clippy::too_many_arguments)]
-pub fn build_claim_for_card<P: ProofBackend>(
-    backend: &P,
-    card: &mut SoftwareSmartcard,
-    pre_key: Bytes32,
-    cohort_version: u64,
-    m_pubs: &[SecpPubkey],
-    cohort_position: u64,
-    pool_leaf_index: u64,
-    commitments: &[Bytes32],
-    header: &RoundHeader,
-    funder_sig: &[u8],
-    signed_roster: &RelayRoster,
-    relay_secret: &X25519StaticSecret,
-    relay_submitter: AlloyAddress,
-    funder_owners: &[RdrAddress],
-    funder_threshold: usize,
-) -> ClaimBundle {
-    let snapshot_pool =
-        SnapshotPool::new(commitments.to_vec(), header.claim_contract_address);
-    let snapshot_cohort = SnapshotCohort::new(m_pubs, header.cohort_root);
-    build_claim_with_snapshots(
-        backend,
-        card,
-        pre_key,
-        cohort_version,
-        snapshot_cohort,
-        cohort_position,
-        snapshot_pool,
-        pool_leaf_index,
-        header,
-        funder_sig,
-        signed_roster,
-        relay_secret,
-        relay_submitter,
-        funder_owners,
-        funder_threshold,
-    )
-}
-
-/// Lower-level variant of `build_claim_for_card` that accepts pre-built
-/// snapshots. Negative tests use this to inject doctored cohort or pool
-/// state (e.g. the non-cohort-member scenario synthesizes a single-leaf
-/// attacker cohort).
-#[allow(clippy::too_many_arguments)]
-pub fn build_claim_with_snapshots<P: ProofBackend>(
-    backend: &P,
-    card: &mut SoftwareSmartcard,
-    pre_key: Bytes32,
-    cohort_version: u64,
-    snapshot_cohort: SnapshotCohort,
-    cohort_position: u64,
-    snapshot_pool: SnapshotPool,
-    pool_leaf_index: u64,
-    header: &RoundHeader,
-    funder_sig: &[u8],
-    signed_roster: &RelayRoster,
-    relay_secret: &X25519StaticSecret,
-    relay_submitter: AlloyAddress,
-    funder_owners: &[RdrAddress],
-    funder_threshold: usize,
-) -> ClaimBundle {
-    match try_build_claim_with_snapshots(
-        backend,
-        card,
-        pre_key,
-        cohort_version,
-        snapshot_cohort,
-        cohort_position,
-        snapshot_pool,
-        pool_leaf_index,
-        header,
-        funder_sig,
-        signed_roster,
-        relay_secret,
-        relay_submitter,
-        funder_owners,
-        funder_threshold,
-    ) {
-        Ok(bundle) => bundle,
-        Err(refusal) => panic!("Relay::submit_voucher: {}", refusal.error),
-    }
-}
-
-/// `build_claim_with_snapshots`, returning the relay's refusal, with the voucher it
-/// opened, instead of panicking on it.
-#[allow(clippy::too_many_arguments)]
-pub fn try_build_claim_with_snapshots<P: ProofBackend>(
-    backend: &P,
-    card: &mut SoftwareSmartcard,
-    pre_key: Bytes32,
-    cohort_version: u64,
-    snapshot_cohort: SnapshotCohort,
-    cohort_position: u64,
-    snapshot_pool: SnapshotPool,
-    pool_leaf_index: u64,
-    header: &RoundHeader,
-    funder_sig: &[u8],
-    signed_roster: &RelayRoster,
-    relay_secret: &X25519StaticSecret,
-    relay_submitter: AlloyAddress,
-    funder_owners: &[RdrAddress],
-    funder_threshold: usize,
-) -> Result<ClaimBundle, ProverRefusal> {
-    // 1. Companion: verify funder + roster sigs, drive card SIGN_VOUCHER,
-    //    encrypt voucher to the relay.
-    let card_ref = CardRefMut(card);
-    // Pin the clock at the same instant the roster was signed; the
-    // 48h-staleness window matches.
-    let clock = Arc::new(MockClock::new(signed_roster.signed_at_unix));
-    let mut companion = Companion::new(
-        card_ref,
-        pre_key,
-        signed_roster.clone(),
-        funder_owners.to_vec(),
-        funder_threshold,
-        clock,
-    );
-    let bundle = HeaderBundle {
-        signed: SignedHeader {
-            header: header.clone(),
-            signature: funder_sig.to_vec(),
-        },
-        first_pool_leaf_index: pool_leaf_index,
-    };
-    let env = companion
-        .build_voucher(&bundle)
-        .expect("Companion::build_voucher");
-    drop(companion); // releases the &mut borrow on the card
-
-    // ISubmission: recipient hands the envelope to the channel, the relay
-    // pulls it on the other side. DirectSubmission is an in-process queue;
-    // production deployments wire mesh transport.
-    let relay_id = signed_roster.relays[0].relay_id;
-    let submission = DirectSubmission::new([relay_id]);
-    submission
-        .submit_voucher(env, &relay_id)
-        .expect("Submission::submit_voucher");
-    let env = submission
-        .pull_voucher(&relay_id)
-        .expect("envelope queued for relay");
-
-    let current_pk = X25519PublicKey::from(relay_secret);
-    let keys = KeyArchive {
-        current_sk: relay_secret.clone(),
-        current_pk,
-        previous_sk: None,
-        previous_pk: None,
-        rotated_at: Instant::now(),
-        rotation_interval: Duration::from_secs(86_400),
-    };
-    let mut relay = Relay::new(
-        BackendRef(backend),
-        keys,
-        snapshot_pool,
-        snapshot_cohort,
-        header.claim_contract_address,
-        address_to_rdr(relay_submitter),
-    );
-
-    let artifacts =
-        match relay.submit_voucher(&env, header.token, cohort_version, cohort_position) {
-            Ok(artifacts) => artifacts,
-            Err(error) => {
-                return Err(ProverRefusal {
-                    envelope: env,
-                    error: error.to_string(),
-                });
+        let mut next = self.run.prepare(step).expect("the move prepares");
+        let call = loop {
+            match next {
+                Prepared::Message(_) => {
+                    self.run.delivered().expect("the relay opens the voucher");
+                    return;
+                }
+                Prepared::Send(call) => break call,
+                Prepared::Prove(witness) => {
+                    println!("Generating {} proof...", witness.circuit());
+                    match self.prove(&witness) {
+                        Ok(proof) => {
+                            next = self.run.call(&proof).expect("a pending claim")
+                        }
+                        Err(error) => {
+                            self.run
+                                .unprovable(&error)
+                                .expect("the trace has copy for the refusal");
+                            return;
+                        }
+                    }
+                }
             }
         };
+        match self.chain.send(&call).await {
+            Ok(receipt) => self.run.landed(&receipt).map(drop),
+            Err(revert) => self.run.refused(&revert).map(drop),
+        }
+        .expect("the trace has copy for the outcome");
+    }
 
-    let claim_witness = artifacts.claim_witness;
-    let pool_witness = artifacts.pool_witness;
+    fn prove(&self, witness: &Witness) -> Result<Vec<u8>, String> {
+        match witness {
+            Witness::Claim(w) => self.prover.generate_claim_proof(w),
+            Witness::Withdraw(w) => self.prover.generate_pool_withdraw_proof(w),
+        }
+        .map_err(|e| e.to_string())
+    }
 
-    // Public-input arrays in the order the claim contract's library
-    // expects.
-    let claim_public_inputs: [U256; 10] = [
-        fr_to_u256(claim_witness.round_id_hi),
-        fr_to_u256(claim_witness.round_id_lo),
-        fr_to_u256(claim_witness.cohort_root),
-        fr_to_u256(claim_witness.chain_id_hi),
-        fr_to_u256(claim_witness.chain_id_lo),
-        fr_to_u256(claim_witness.destination),
-        fr_to_u256(claim_witness.amount),
-        fr_to_u256(claim_witness.nullifier),
-        fr_to_u256(claim_witness.claim_contract_address),
-        fr_to_u256(claim_witness.relay_submitter),
-    ];
-    let pool_public_inputs: [U256; 5] = [
-        fr_to_u256(pool_witness.pool_root),
-        fr_to_u256(pool_witness.claim_nullifier),
-        fr_to_u256(pool_witness.token),
-        fr_to_u256(pool_witness.amount),
-        fr_to_u256(pool_witness.recipient),
-    ];
+    /// The funder multisig's owners ask for the round's residual. `late` first moves
+    /// the next block past the close time plus the timelock, when it is not there yet.
+    async fn recover(&mut self, late: bool) {
+        let header = self.run.round_header().clone();
+        let provider = self.chain.provider();
+        let target = header.close_time + RESIDUAL_TIMELOCK + 60;
+        let latest = provider
+            .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
+            .await
+            .expect("eth_getBlockByNumber")
+            .expect("a latest block");
+        if late && latest.header.timestamp < target {
+            provider
+                .raw_request::<_, serde_json::Value>(
+                    "evm_setNextBlockTimestamp".into(),
+                    (target,),
+                )
+                .await
+                .expect("evm_setNextBlockTimestamp");
+        }
+        let dep = self.chain.deployment;
+        let recover = IClaimContract::funderUnshieldResidualCall {
+            roundId: U256::from_be_bytes(header.round_id),
+        }
+        .abi_encode();
+        let (mined, execute) = self
+            .chain
+            .multisig(dep.claim_contract, recover.clone())
+            .await;
+        match execute {
+            None => self.run.recovered(&mined),
+            Some(execute) => {
+                // `Multisig.execute` reverts with `ExecutionFailed()` whatever the inner
+                // call's reason; the multisig's own call names it.
+                let inner = self
+                    .chain
+                    .read(&Call {
+                        from: dep.multisig,
+                        to: dep.claim_contract,
+                        data: recover.into(),
+                    })
+                    .await
+                    .expect_err("the residual call reverts");
+                self.run.recovery_refused(&mined, &execute, &inner);
+            }
+        }
+    }
 
-    let voucher = artifacts.voucher;
-    let _ = pack_round_id; // keep import live
+    pub async fn balance(&self, account: Address) -> U256 {
+        let balance_of = IMockERC20::balanceOfCall { account };
+        let out = self
+            .chain
+            .read(&Call {
+                from: Address::ZERO,
+                to: self.chain.deployment.token,
+                data: balance_of.abi_encode().into(),
+            })
+            .await
+            .expect("balanceOf");
+        U256::from_be_slice(&out)
+    }
 
-    Ok(ClaimBundle {
-        claim_proof: artifacts.claim_proof,
-        pool_proof: artifacts.pool_proof,
-        claim_public_inputs,
-        pool_public_inputs,
-        claim_witness,
-        pool_witness,
-        destination: address_from_rdr(voucher.destination),
-        claim_nullifier: fr_to_u256(claim_witness_nullifier_fr_from_be(
-            &voucher.claim_nullifier,
-        )),
-        m_pub: voucher.m,
-        derived_pub: voucher.derived_pubkey,
-        signature: voucher.signature,
-        envelope: env,
-    })
-}
+    /// The claim contract's balance in the pool.
+    pub async fn pool_balance(&self) -> U256 {
+        let dep = self.chain.deployment;
+        let balance = IShieldedPool::balanceCall {
+            claimContract: dep.claim_contract,
+        };
+        let out = self
+            .chain
+            .read(&Call {
+                from: Address::ZERO,
+                to: dep.pool,
+                data: balance.abi_encode().into(),
+            })
+            .await
+            .expect("balance");
+        U256::from_be_slice(&out)
+    }
 
-/// Helper: convert a 32-byte big-endian `claim_nullifier` from the voucher
-/// into an `Fr`. The field-side value is the canonical nullifier; we
-/// re-export it as `U256` for the on-chain assertions.
-fn claim_witness_nullifier_fr_from_be(be: &Bytes32) -> Fr {
-    fr_from_be_bytes(be)
-}
-
-/// Submit a `ClaimBundle` to the deployed claim contract from the given
-/// `relay_signer_idx` (anvil prefunded account).
-///
-/// Routes the signed claim through `IAnonymousTransport`. The relay builds
-/// the typed call, fills + signs via the provider's wallet (the rotated
-/// EOA in production), then hands opaque EIP-2718 bytes to
-/// `DirectAnonymousTransport`. Receipt polling stays on the caller.
-pub async fn submit_claim_from_owner(
-    harness: &AnvilHarness,
-    deployment: &Deployment,
-    bundle: &ClaimBundle,
-    relay_signer_idx: usize,
-) -> Result<alloy::rpc::types::TransactionReceipt, Box<dyn std::error::Error + Send + Sync>>
-{
-    let p = harness.owner_provider(relay_signer_idx);
-    let signer: PrivateKeySigner = ANVIL_OWNER_PKS[relay_signer_idx].parse()?;
-    let from = signer.address();
-    let wallet = EthereumWallet::from(signer);
-
-    let cc = IClaimContract::new(deployment.claim_contract, &p);
-    let tx_request = cc
-        .claim(
-            Bytes::from(bundle.claim_proof.clone()),
-            bundle.claim_public_inputs,
-            Bytes::from(bundle.pool_proof.clone()),
-            bundle.pool_public_inputs,
-        )
-        .into_transaction_request()
-        .with_from(from);
-
-    harness.trace.record(Act::Voucher(&bundle.envelope)).await;
-    let nonce = p.get_transaction_count(from).await?;
-    let chain_id = p.get_chain_id().await?;
-    let gas_price = p.get_gas_price().await?;
-    let gas_limit = match p.estimate_gas(tx_request.clone()).await {
-        Ok(gas) => gas,
-        Err(error) => {
-            let revert = trace::revert_name(
-                error.as_error_resp().and_then(|e| e.as_revert_data()),
-                &error.to_string(),
+    /// Checks the trace. With `--features trace` it writes the file; without it, it
+    /// compares the copy with the committed file and fails on any drift.
+    pub fn finish(self) {
+        let path = project_root()
+            .join("traces")
+            .join(format!("{}.jsonl", self.run.scenario().name));
+        let mock = self.run.mock();
+        let recorder = self.run.into_recorder();
+        if cfg!(feature = "trace") {
+            assert!(
+                !mock,
+                "traces/ takes real proofs only; unset RDR_USE_MOCK_PROOFS to record"
             );
-            harness
-                .trace
-                .record(Act::Claim {
-                    bundle,
-                    from,
-                    refused: Some(&revert),
-                })
-                .await;
-            return Err(error.into());
+            recorder
+                .finish(&path, open)
+                .expect("the trace checks and writes");
+        } else {
+            recorder.check(open).expect("the trace checks");
+            assert_same_words(&recorder, &path);
         }
-    };
-    let tx_request = tx_request
-        .with_nonce(nonce)
-        .with_chain_id(chain_id)
-        .with_gas_limit(gas_limit)
-        .with_max_fee_per_gas(gas_price * 2)
-        .with_max_priority_fee_per_gas(gas_price);
-
-    let tx_envelope = tx_request.build(&wallet).await?;
-    let raw = tx_envelope.encoded_2718();
-
-    let transport = DirectAnonymousTransport::new(p.clone());
-    let tx_hash = B256::from(transport.submit(&raw).await?);
-
-    let mut attempts = 0;
-    loop {
-        if let Some(r) = p.get_transaction_receipt(tx_hash).await? {
-            harness
-                .trace
-                .record(Act::Claim {
-                    bundle,
-                    from,
-                    refused: None,
-                })
-                .await;
-            return Ok(r);
-        }
-        attempts += 1;
-        if attempts > 200 {
-            return Err("timed out waiting for tx receipt".into());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
-/// Build a deterministic X25519 secret from a 32-byte seed. Tests pass
-/// distinct seeds for reproducibility.
-pub fn relay_secret_from_seed(seed: [u8; 32]) -> X25519StaticSecret {
-    X25519StaticSecret::from(seed)
+/// Every human-written string in the trace: header copy, step titles and phases,
+/// plain copy and cell reasons. Hashes and proofs differ on each run, so the drift
+/// check skips them.
+fn words(header: &Header<'_>, steps: &[Step<'_>]) -> Vec<String> {
+    let mut words = vec![header.title.to_string(), header.summary.to_string()];
+    words.extend(header.simplifications.iter().map(ToString::to_string));
+    words.extend(
+        header
+            .terms
+            .iter()
+            .map(|t| format!("{}: {}", t.term, t.means)),
+    );
+    for step in steps {
+        words.push(step.title.to_string());
+        words.push(format!("{:?}", step.phase));
+        if let Some(plain) = &step.plain {
+            words.push(plain.title.to_string());
+            words.push(plain.body.to_string());
+            words.extend(plain.label.iter().map(ToString::to_string));
+            words.extend(plain.command.iter().map(ToString::to_string));
+            words.extend(plain.sees.iter().map(|(o, s)| format!("{o} sees: {s}")));
+        }
+        for (observer, row) in &step.observations {
+            for (field, cell) in row {
+                words.push(format!("{observer}.{field}: {:?} {}", cell.level, cell.why));
+            }
+        }
+    }
+    words
+}
+
+/// Panics when the copy has drifted from the committed trace.
+fn assert_same_words(recorder: &Recorder<'_>, path: &Path) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let committed = trace_recorder::parse(&text).expect("the committed trace parses");
+    assert_eq!(
+        words(recorder.header(), recorder.steps()),
+        words(&committed.header, &committed.steps),
+        "{} is stale: re-record it with --features trace",
+        path.display()
+    );
 }

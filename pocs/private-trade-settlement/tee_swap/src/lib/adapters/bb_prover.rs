@@ -1,131 +1,14 @@
 use std::path::PathBuf;
 
-use alloy::primitives::{B256, Bytes};
-use serde::Serialize;
+use alloy::primitives::Bytes;
+use tee_swap_core::circuit::ProverInput;
 use tokio::process::Command;
 
 use crate::ports::{
     self,
     TransferProof,
-    TransferPublicInputs,
     TransferWitness,
 };
-
-/// Circuit's MAX_DEPTH (must match `circuits/transfer/src/main.nr`).
-const CIRCUIT_MAX_DEPTH: usize = 20;
-
-/// Format a B256 as a hex string for Noir (`0x…`).
-fn format_field(value: &B256) -> String {
-    format!("{}", value)
-}
-
-/// Pad a B256 path to `max_depth` and convert each element to a hex string.
-fn pad_field_array(path: &[B256], max_depth: usize) -> Vec<String> {
-    let mut padded = path.to_vec();
-    padded.resize(max_depth, B256::ZERO);
-    padded.iter().map(format_field).collect()
-}
-
-/// Pad an index array to `max_depth`.
-fn pad_index_array(indices: &[u8], max_depth: usize) -> Vec<u8> {
-    let mut padded = indices.to_vec();
-    padded.resize(max_depth, 0);
-    padded
-}
-
-/// TOML-serializable input for the unified transfer circuit.
-///
-/// Field names **must** match the Noir circuit parameter names exactly.
-#[derive(Serialize)]
-struct TransferProverInput {
-    // -- Public inputs (9) --
-    nullifier: String,
-    root: String,
-    new_commitment: String,
-    timeout: String,
-    pk_stealth: String,
-    h_swap: String,
-    #[serde(rename = "h_R")]
-    h_r: String,
-    h_meta: String,
-    h_enc: String,
-
-    // -- Private: input note --
-    sk_lo: String,
-    sk_hi: String,
-    in_chain_id: String,
-    in_value: u64,
-    in_asset_id: String,
-    in_owner: String,
-    in_fallback_owner: String,
-    in_timeout: String,
-    in_salt: String,
-    proof_length: u32,
-    path_elements: Vec<String>,
-    path_indices: Vec<u8>,
-
-    // -- Private: output note --
-    out_chain_id: String,
-    out_value: u64,
-    out_asset_id: String,
-    out_owner: String,
-    out_fallback_owner: String,
-    out_timeout: String,
-    out_salt: String,
-
-    // -- Private: lock-mode extras --
-    swap_id: String,
-    r_lo: String,
-    r_hi: String,
-    pk_meta_x: String,
-    pk_meta_y: String,
-    encrypted_salt: String,
-}
-
-impl From<&TransferWitness> for TransferProverInput {
-    fn from(w: &TransferWitness) -> Self {
-        Self {
-            // Public
-            nullifier: format_field(&w.nullifier),
-            root: format_field(&w.root),
-            new_commitment: format_field(&w.new_commitment),
-            timeout: format_field(&w.timeout),
-            pk_stealth: format_field(&w.pk_stealth),
-            h_swap: format_field(&w.h_swap),
-            h_r: format_field(&w.h_r),
-            h_meta: format_field(&w.h_meta),
-            h_enc: format_field(&w.h_enc),
-            // Private: input note
-            sk_lo: format_field(&w.sk_lo),
-            sk_hi: format_field(&w.sk_hi),
-            in_chain_id: format_field(&w.in_chain_id),
-            in_value: w.in_value,
-            in_asset_id: format_field(&w.in_asset_id),
-            in_owner: format_field(&w.in_owner),
-            in_fallback_owner: format_field(&w.in_fallback_owner),
-            in_timeout: format_field(&w.in_timeout),
-            in_salt: format_field(&w.in_salt),
-            proof_length: w.proof_length,
-            path_elements: pad_field_array(&w.path_elements, CIRCUIT_MAX_DEPTH),
-            path_indices: pad_index_array(&w.path_indices, CIRCUIT_MAX_DEPTH),
-            // Private: output note
-            out_chain_id: format_field(&w.out_chain_id),
-            out_value: w.out_value,
-            out_asset_id: format_field(&w.out_asset_id),
-            out_owner: format_field(&w.out_owner),
-            out_fallback_owner: format_field(&w.out_fallback_owner),
-            out_timeout: format_field(&w.out_timeout),
-            out_salt: format_field(&w.out_salt),
-            // Private: lock extras
-            swap_id: format_field(&w.swap_id),
-            r_lo: format_field(&w.r_lo),
-            r_hi: format_field(&w.r_hi),
-            pk_meta_x: format_field(&w.pk_meta_x),
-            pk_meta_y: format_field(&w.pk_meta_y),
-            encrypted_salt: format_field(&w.encrypted_salt),
-        }
-    }
-}
 
 /// BBProver generates ZK proofs by shelling out to nargo and bb (Barretenberg CLI).
 ///
@@ -147,7 +30,7 @@ impl BBProver {
 
     /// Generate Prover.toml content for the transfer circuit.
     fn format_transfer_prover_toml(witness: &TransferWitness) -> String {
-        let input = TransferProverInput::from(witness);
+        let input = ProverInput::from(witness);
         toml::to_string(&input).expect("failed to serialize transfer prover input")
     }
 
@@ -235,26 +118,18 @@ impl ports::prover::Prover for BBProver {
         let prover_toml = Self::format_transfer_prover_toml(witness);
         let proof_bytes = self.prove_circuit("transfer", &prover_toml).await?;
 
-        let public_inputs = TransferPublicInputs {
-            nullifier: witness.nullifier,
-            root: witness.root,
-            new_commitment: witness.new_commitment,
-            timeout: witness.timeout,
-            pk_stealth: witness.pk_stealth,
-            h_swap: witness.h_swap,
-            h_r: witness.h_r,
-            h_meta: witness.h_meta,
-            h_enc: witness.h_enc,
-        };
-
-        Ok(TransferProof::new(Bytes::from(proof_bytes), public_inputs))
+        Ok(TransferProof::new(
+            Bytes::from(proof_bytes),
+            witness.public_inputs(),
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy::primitives::U256;
+    use alloy::primitives::{B256, U256};
+    use tee_swap_core::circuit::CIRCUIT_MAX_DEPTH;
     use ark_ec::{CurveGroup, PrimeGroup};
     use ark_grumpkin::Projective;
 

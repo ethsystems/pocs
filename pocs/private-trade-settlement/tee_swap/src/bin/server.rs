@@ -160,7 +160,8 @@ async fn main() {
 
     // ── Start axum HTTPS server on loopback ───────────────────────────────────
     let addr: SocketAddr = AXUM_ADDR.parse().expect("valid socket address");
-    let (_handle, bound_addr) = server::start_server(coordinator, &tee, addr)
+    let tls_key = rcgen::KeyPair::generate().expect("a fresh TLS key");
+    let (_handle, bound_addr) = server::start_server(coordinator, &tee, addr, tls_key)
         .await
         .unwrap_or_else(|e| {
             error!("cannot start server: {e}");

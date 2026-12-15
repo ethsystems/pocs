@@ -7,6 +7,8 @@ mod trace;
 
 use petition::Stage;
 use trace::{
+    ChapterCopy,
+    OPEN_AND_SIGN,
     Scenario,
     WALLET_SIMULATES,
 };
@@ -20,6 +22,15 @@ async fn late_batch_refused() {
         summary: "Six enrolled people sign a petition, but the relayer tries to post their signatures only after the signing period has ended. The petition contract refuses the batch, so none of the six signatures count.",
         simplifications: &[WALLET_SIMULATES],
         terms: &["class", "credential issuer", "relayer", "petition contract"],
+        chapters: &[
+            OPEN_AND_SIGN,
+            ChapterCopy {
+                id: "post",
+                title: "Post too late",
+                preview: "The signing period ends before the relayer posts the six signatures.",
+                recap: "The petition contract refused the late batch, so none of the six signatures count. The call was never sent, so the public and the credential issuer saw no signature; only the relayer still holds them.",
+            },
+        ],
     };
     let mut stage = Stage::open(scenario, [3, 3]).await;
     stage.sign_all().await;

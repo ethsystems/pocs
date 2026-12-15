@@ -1,0 +1,38 @@
+[package]
+name = "shielded-notes-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+alloy-primitives = { version = "1", default-features = false, features = ["std", "serde"] }
+alloy-sol-types = { version = "1", default-features = false, features = ["std"] }
+ark-bn254 = "0.5"
+ark-ff = "0.5"
+k256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "ecdsa"] }
+light-poseidon = "0.4"
+num-bigint = "0.4"
+rand = { version = "0.10", default-features = false, features = ["chacha"] }
+rotortree = { version = "0.17", default-features = false, features = ["std"] }
+sealring = { version = "0.3.0", default-features = false, features = ["k256"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"
+trace-recorder = { path = "../../../../crates/trace-recorder" }
+wasm-bindgen = { version = "0.2", optional = true }
+
+[dev-dependencies]
+rand = "0.10"
+
+[features]
+# The wasm runner's exports.
+wasm = ["dep:wasm-bindgen"]
+
+[lints.rust]
+private_interfaces = "deny"
+private_bounds = "deny"
+unused_must_use = "deny"

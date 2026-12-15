@@ -28,14 +28,17 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 - **Term**: a protocol word that Plain Copy cannot avoid, declared with what it means.
 - **Note**: an encrypted payload addressed to a Persona.
 - **Producer**: the program that writes a Trace, a PoC scenario linked against `trace-recorder`.
+- **Chapter**: a run of consecutive Flow Steps that a Consumer presents as one stage of the story.
 - **Consumer**: a program that reads a Trace, validates it, opens its Notes and presents it.
 
 ## 3. Architecture
 
 | Participant | Role | Operator |
 |---|---|---|
-| Producer | Runs a scenario against a local chain and writes a Trace | PoC test, run by hand |
+| Producer | Runs a scenario against a chain and writes a Trace | PoC test, run by hand; or the PoC's core, compiled to wasm |
 | Consumer | Validates a Trace, opens its Notes and presents it | Not specified |
+
+The chain is a local development chain, an in-memory chain that a wasm runner starts from a recorded starting state, or a public testnet. The Header's `chains` tell them apart by chain id (Section 5.2).
 
 The Producer is trusted to record what the run did and to classify each Cell honestly. The Consumer can check three claims without that trust: that each sealed Note opens under its declared key, that each confidential balance that lists Notes equals their sum, and that each verified proof travelled in the calldata of a confirmed transaction. It cannot check a Cell's level, and it does not re-verify proofs. The transaction that ran the on-chain verifier is the evidence for a proof.
 
@@ -48,7 +51,7 @@ A Trace is public. `pocs-private` syncs to the public `ethsystems/pocs` reposito
 1. The Producer builds the Header before the first action.
 2. After each action, the Producer appends one Step. The Step records the Artifacts of the action, a Cell for every Observer and Field pair, and the balances of every Persona after the action.
 3. A call that the node rejects before it is mined is recorded as a `reject` Step with a `rejected` transaction. A call that is mined and then reverts is recorded as a `reject` Step with a `reverted` transaction, which has a hash and a block (Section 5.5).
-4. At the end of the run, the Producer validates the Trace against Section 4.2, opens every Note and checks every balance as Section 4.3 says, and writes it to `<poc>/traces/<scenario>.jsonl`. The Producer MUST NOT write a Trace that fails a check.
+4. At the end of the run, the Producer validates the Trace against Section 4.2, opens every Note and checks every balance as Section 4.3 says, and writes it to `<poc>/traces/<scenario>.jsonl`. The Producer MUST NOT write a Trace that fails a check. Compiled to wasm, the Producer resumes a committed Trace after its Setup Steps and hands the Consumer each Step as it records it; it writes no Trace. The Header stays as recorded, so its `title`, `summary` and Chapter copy describe the recorded run, also when the reader changes an amount.
 5. The Producer sets `mock_proofs` when the run used mock proofs, and SHOULD NOT write such a Trace where Traces are published.
 6. The Producer SHOULD give every Step Plain Copy, mark each Setup Step, and declare each Term its Plain Copy uses (Section 5.7).
 
@@ -69,7 +72,8 @@ The Producer and the Consumer MUST both reject a Trace that breaks any of these 
 11. Every hex value is lowercase, `0x`-prefixed and of even length.
 12. The Header has `schema` 2, unique ids within each list, unique `term` values in `terms`, within each Persona's keys and within each `fixed` layout's fields, no declared action that is already core, unique chain ids, assets and contracts on declared chains, no contract address declared twice on one chain, and `fixed` layout fields that end within `len`.
 13. Every proof whose `circuit` the Header declares in `circuits` has one public input per declared name.
-14. Every Setup Step precedes every Flow Step. Either every Step has `plain` or none does. A `plain` has a non-blank `title` and `body`, and every `sees` key names a declared Observer and maps to a non-blank sentence.
+14. Every Setup Step precedes every Flow Step. Either every Step has `plain` or none does. A `plain` has a non-blank `title` and `body`, a non-blank `label` and `command` where present, and every `sees` key names a declared Observer and maps to a non-blank sentence.
+15. When the Header has `chapters`, no Chapter is empty, and their `steps`, joined in order, are exactly the indices of the Flow Steps in ascending order.
 
 Unknown members are errors in every object this document defines. A value typed `any` or `object` is not checked.
 
@@ -116,6 +120,7 @@ Header:
     note_domains?  [NoteDomain] # Section 5.6
     note_layouts?  [NoteLayout] # Section 5.6
     terms?         [Term]       # Section 5.7
+    chapters?      [Chapter]    # Section 5.7
 
 Map:       use_case, approach: string; patterns: [string]   # ethsystems/map slugs [map]
 Chain:     chain_id: integer; name: string
@@ -200,17 +205,22 @@ LayoutField:  name: string; offset: integer; type: "bytes32" | "address" | "u64"
 A Trace has two readers: one who knows the protocol and one who knows the business it serves. `title`, the Cells and the Artifacts serve the first. Plain Copy serves the second, and replaces none of them.
 
 ```
-Plain:    title, body: string; sees?: {Observer id: string}
+Plain:    title, body: string; label?, command?: string; sees?: {Observer id: string}
 Term:     term, means: string
+Chapter:  id, title, preview, recap: string; steps: [integer]   # Flow Step indices
 ```
 
 - `plain.title` names the business event, not the protocol operation: "Investors pass eligibility checks", not "Operator attests a cohort of 10 keys". It MUST NOT use a verb that implies an event the Step does not record, such as "join" for a Step that registers investors who have not yet subscribed.
 - `plain.body` says in one or two sentences what happened and why the design does it that way, for example that subscriptions are batched so that no one can match an amount to an investor. It SHOULD NOT contain addresses, hashes, method names or other hex.
+- `plain.label` names the Step in a word or two, for a progress bar: "Pay", "Freeze".
+- `plain.command` is what the actor does, as an imperative for a button: "Sign the petition", "Freeze Bob's holding". A Consumer that lets the reader act as the actor labels the action with it.
 - `plain.sees` says, per Observer, what that Observer can and cannot learn, in the reader's words: "The public sees one deposit of 600 into the fund's account, but not who it is for." Each sentence MUST agree with that Observer's Cells. A Consumer builds a sentence from the Cells for an Observer that `sees` omits.
 - `terms` defines each protocol word the copy keeps, such as "shielded pool: one account that holds the fund's shares for every investor who chose privacy". A Consumer SHOULD explain a Term where it first appears.
 - An Observer's `label` is read beside Plain Copy, so it SHOULD name the audience as the reader would: "The public", not "Chain observer".
 
 A Setup Step happens once, before the scenario: deploying contracts, onboarding a cohort, funding accounts. It is part of the record, so the Producer records it like any other Step and marks it with `phase: "setup"`. A Consumer SHOULD show the Flow Steps as the scenario, and present the Setup Steps as one "happens once" stage that the reader can open.
+
+A Chapter groups the Flow Steps that tell one stage of the story, such as subscribing or redeeming. `preview` says in a sentence what the Chapter is about to show, and `recap` what it showed; both follow the rules for `plain.body`. A Consumer that has `chapters` SHOULD show a Chapter's `preview` before its first Step and its `recap` after its last. Without `chapters`, each Flow Step is its own stage.
 
 A Consumer SHOULD present a Trace with Plain Copy first. Before the first Step, it shows the Header's `title` and `summary` and the Flow Steps numbered by `plain.title`. At each Step, it shows `plain.title`, `plain.body` and `plain.sees`, with `title`, the matrix and the Artifacts one level down.
 
@@ -241,7 +251,7 @@ Neither property holds for an opened Note, which the Consumer takes on trust.
 - A Cell's level is the Producer's claim. No rule checks that a `hidden` Field is in fact hidden.
 - Plain Copy is the Producer's claim too. No rule checks that a `sees` sentence agrees with its Cells, or that `plain.title` describes what the Artifacts show. A claim the copy makes, such as "transfers only reach eligible investors", is backed only where some Trace records the refusal that proves it.
 - The Consumer does not re-verify proofs. It shows the verifier transaction instead, and rule 8 checks only that the proof travelled in its calldata.
-- Traces are recorded on a local development chain. Transaction hashes cannot be looked up on a public explorer, and the Consumer SHOULD link an explorer only for chain ids it knows are public.
+- A Trace recorded on a local or in-page chain has transaction hashes that no public explorer knows. The Consumer SHOULD link an explorer only for chain ids it knows are public, such as a testnet's.
 
 ## 7. References
 

@@ -7,7 +7,8 @@ let mut recorder = Recorder::new(header);
 let tx = recorder.next_id();   // one counter for every artifact id
 recorder.push(step);
 recorder.check(open)?;   // Section 4.2, then opens every note and sums every balance (4.3)
-recorder.finish(Path::new("traces/my_scenario.jsonl"), open)?;   // checks, then streams
+recorder.finish(Path::new("traces/my_scenario.jsonl"), open)?;   // checks, then writes
+// or: let jsonl = recorder.into_jsonl(open)?;   // checks, then returns the text
 
 let text = fs::read_to_string(path)?;
 let trace = trace_recorder::parse(&text)?;   // Section 4.2; strings borrow from `text`

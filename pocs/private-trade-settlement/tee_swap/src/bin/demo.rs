@@ -74,6 +74,7 @@ async fn scenario_happy_path() {
         meta_a.pk_x(),
         B256::ZERO,
         B256::ZERO,
+        &mut rng,
     );
     let leaf_idx_a = tree_chain1.len() as u64;
     tree_chain1.insert_commitment(&note_a.commitment());
@@ -90,6 +91,7 @@ async fn scenario_happy_path() {
         meta_b.pk_x(),
         B256::ZERO,
         B256::ZERO,
+        &mut rng,
     );
     let leaf_idx_b = tree_chain2.len() as u64;
     tree_chain2.insert_commitment(&note_b.commitment());
@@ -111,6 +113,7 @@ async fn scenario_happy_path() {
         &note_a,
         &proof_a,
         root_a,
+        &mut rng,
     );
     tree_chain1.insert_commitment(&lock_a.locked_note.commitment());
     println!(
@@ -135,6 +138,7 @@ async fn scenario_happy_path() {
         &note_b,
         &proof_b,
         root_b,
+        &mut rng,
     );
     tree_chain2.insert_commitment(&lock_b.locked_note.commitment());
     println!(
@@ -239,6 +243,7 @@ async fn scenario_happy_path() {
         PartyRole::B,
         &locked_proof_a,
         locked_root_a,
+        &mut rng,
     );
 
     // Verify B's claim reconstructed the correct note
@@ -286,6 +291,7 @@ async fn scenario_happy_path() {
         PartyRole::A,
         &locked_proof_b,
         locked_root_b,
+        &mut rng,
     );
 
     assert_eq!(
@@ -353,6 +359,7 @@ fn scenario_refund_path() {
         meta_a.pk_x(),
         B256::ZERO,
         B256::ZERO,
+        &mut rng,
     );
     let leaf_idx_a = tree_chain1.len() as u64;
     tree_chain1.insert_commitment(&note_a.commitment());
@@ -365,6 +372,7 @@ fn scenario_refund_path() {
         meta_b.pk_x(),
         B256::ZERO,
         B256::ZERO,
+        &mut rng,
     );
     let leaf_idx_b = tree_chain2.len() as u64;
     tree_chain2.insert_commitment(&note_b.commitment());
@@ -381,6 +389,7 @@ fn scenario_refund_path() {
         &note_a,
         &proof_a,
         root_a,
+        &mut rng,
     );
     tree_chain1.insert_commitment(&lock_a.locked_note.commitment());
     println!("  Party A locked {} USD", lock_a.locked_note.value);
@@ -394,6 +403,7 @@ fn scenario_refund_path() {
         &note_b,
         &proof_b,
         root_b,
+        &mut rng,
     );
     tree_chain2.insert_commitment(&lock_b.locked_note.commitment());
     println!("  Party B locked {} BOND", lock_b.locked_note.value);
@@ -418,6 +428,7 @@ fn scenario_refund_path() {
         &meta_a.sk,
         &locked_proof_a,
         locked_root_a,
+        &mut rng,
     );
     println!(
         "  Party A refunds {} USD on Chain 1",
@@ -438,6 +449,7 @@ fn scenario_refund_path() {
         &meta_b.sk,
         &locked_proof_b,
         locked_root_b,
+        &mut rng,
     );
     println!(
         "  Party B refunds {} BOND on Chain 2",

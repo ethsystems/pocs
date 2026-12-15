@@ -5,11 +5,16 @@
 //! The pool submission helpers below carry their own `sol!` bindings rather than going
 //! through `ChainWriter`, so that a scenario can assert on the decoded revert of a
 //! rejected submission and on the events of an accepted one.
+//!
+//! A traced scenario instead plays a core `Run` (`Stage::play`): the run prepares each
+//! move and records its step, and the harness proves and sends what it asks for. Blocks
+//! start at a fixed time and come one second apart, so every run builds the same chain.
 
 #![allow(dead_code)]
 
 use std::{
     borrow::Cow,
+    fs,
     path::PathBuf,
     process::Command,
     sync::{
@@ -23,7 +28,11 @@ use std::{
 };
 
 use alloy::{
-    network::EthereumWallet,
+    consensus::Transaction as _,
+    network::{
+        EthereumWallet,
+        TransactionBuilder,
+    },
     primitives::{
         Address as AlloyAddress,
         B256,
@@ -38,13 +47,23 @@ use alloy::{
     rpc::types::{
         Log,
         TransactionReceipt,
+        TransactionRequest,
     },
     signers::local::PrivateKeySigner,
     sol,
     sol_types::SolError,
 };
 use ark_bn254::Fr;
+use rand::{
+    SeedableRng,
+    rngs::ChaCha20Rng,
+};
 use tempfile::TempDir;
+use trace_recorder::{
+    Header,
+    Recorder,
+    Step,
+};
 
 use shielded_pool_compliance::{
     adapters::{
@@ -107,19 +126,32 @@ use shielded_pool_compliance::{
         WithdrawRequest,
     },
 };
+use shielded_pool_compliance_core::{
+    run::{
+        Call,
+        Deployment as RunDeployment,
+        Prepared,
+        Receipt,
+        Run,
+    },
+    scenario::{
+        BASE_EPOCH,
+        Move,
+        Scenario,
+        audit_key,
+    },
+    trace::open,
+};
 
 pub mod proof_backend;
-pub mod trace;
 
 use proof_backend::{
     prover,
     use_mock_proofs,
 };
-use trace::{
-    PoolCall,
-    ShieldedPersona,
-    Tracer,
-};
+
+/// Where `scripts/export.sh` asks the traced scenarios to write what the wasm runner needs.
+const EXPORTS: &str = "SHIELDED_POOL_COMPLIANCE_EXPORTS";
 
 /// Anvil's default prefunded accounts. 0 is the deployer and holds every registry and
 /// pool role the tests exercise; 1 is `blockedFundsAccount`.
@@ -323,14 +355,18 @@ pub struct AnvilHarness {
     accounts: Vec<AlloyAddress>,
     pub use_mock: bool,
     now: Arc<AtomicU64>,
-    pub trace: Tracer,
 }
 
 impl AnvilHarness {
     /// Alloy picks a free port and reports it through `endpoint_url()`, so several test
-    /// binaries can hold their own node at once.
-    pub fn start() -> Self {
-        let anvil = alloy::node_bindings::Anvil::new().chain_id(31337).spawn();
+    /// binaries can hold their own node at once. Blocks start in `BASE_EPOCH` and come
+    /// one second apart.
+    pub async fn start() -> Self {
+        let genesis = BASE_EPOCH * shielded_pool_compliance::EPOCH_SECONDS;
+        let anvil = alloy::node_bindings::Anvil::new()
+            .chain_id(31337)
+            .args(["--timestamp", &genesis.to_string()])
+            .spawn();
         let endpoint = anvil.endpoint();
 
         let mut providers = Vec::with_capacity(ANVIL_KEYS.len());
@@ -347,6 +383,11 @@ impl AnvilHarness {
             );
         }
 
+        let _: serde_json::Value = providers[DEPLOYER]
+            .raw_request(Cow::Borrowed("anvil_setBlockTimestampInterval"), (1,))
+            .await
+            .expect("fixed block times");
+
         Self {
             _anvil: anvil,
             endpoint,
@@ -355,7 +396,6 @@ impl AnvilHarness {
             accounts,
             use_mock: use_mock_proofs(),
             now: Arc::new(AtomicU64::new(0)),
-            trace: Tracer::default(),
         }
     }
 
@@ -432,6 +472,9 @@ impl AnvilHarness {
                 "--private-key",
                 &self.deployer_pk,
                 "--broadcast",
+                // One transaction per block, so the deploy takes the same blocks on
+                // every run.
+                "--slow",
             ])
             .env("FOUNDRY_PROFILE", "deploy")
             .env("USE_MOCK_VERIFIER", if self.use_mock { "true" } else { "false" })
@@ -561,7 +604,7 @@ pub type AttestationTree = RotorMerkleTree<20>;
 /// expose: the spending key recomputes velocity nullifiers, the owner pubkey addresses
 /// the subject in a cohort and in the auditor's reconstruction.
 pub struct TestWallet {
-    /// The trace persona this wallet plays, or `unnamed` outside a traced scenario.
+    /// The persona this wallet plays in a test's own messages.
     pub persona: &'static str,
     _commitments_dir: TempDir,
     _attestations_dir: TempDir,
@@ -573,22 +616,12 @@ pub struct TestWallet {
 
 impl TestWallet {
     pub fn new() -> Self {
+        let rng = &mut rand::rng();
         Self::with_keys(
             "unnamed",
-            SpendingKey::random(),
-            ViewingKey::random(),
-            ComplianceViewingKey::random(),
-        )
-    }
-
-    /// A wallet holding a trace persona's fixed keys, so the trace header can print
-    /// the keys that open its notes.
-    pub fn persona(persona: &ShieldedPersona) -> Self {
-        Self::with_keys(
-            persona.id,
-            persona.spending_key(),
-            persona.viewing_key(),
-            persona.compliance_viewing_key(),
+            SpendingKey::random(rng),
+            ViewingKey::random(rng),
+            ComplianceViewingKey::random(rng),
         )
     }
 
@@ -661,6 +694,17 @@ pub async fn issue_cohort(
     subjects: Vec<OwnerPubkey>,
     generation: Generation,
 ) -> Cohort {
+    add_attester(harness, deployment).await;
+    let cohort = build_cohort(harness, deployment, subjects, generation).await;
+    submit_cohort(harness, deployment, &cohort)
+        .await
+        .expect("addAttestations");
+    harness.sync_clock().await;
+    cohort
+}
+
+/// Grants the deployer `ATTESTER_ROLE` unless it already holds it.
+pub async fn add_attester(harness: &AnvilHarness, deployment: &Deployment) {
     let provider = harness.provider(DEPLOYER);
     let registry = IAttestationRegistry::new(deployment.registry, &provider);
 
@@ -679,14 +723,6 @@ pub async fn issue_cohort(
             .await
             .expect("addAttester receipt");
     }
-
-    let cohort = build_cohort(harness, deployment, subjects, generation).await;
-    let receipt = submit_cohort(harness, deployment, &cohort)
-        .await
-        .expect("addAttestations");
-    harness.sync_clock().await;
-    harness.trace.onboard(&receipt, &cohort).await;
-    cohort
 }
 
 pub async fn build_cohort(
@@ -764,7 +800,7 @@ pub async fn mint_and_approve(
     deployment: &Deployment,
     holder: usize,
     amount: u64,
-) {
+) -> [TransactionReceipt; 2] {
     let provider = harness.provider(holder);
     let token = IMockERC20::new(deployment.token, &provider);
     let mint = token
@@ -784,7 +820,7 @@ pub async fn mint_and_approve(
         .await
         .expect("approve receipt");
     harness.sync_clock().await;
-    harness.trace.fund(&mint, &approve).await;
+    [mint, approve]
 }
 
 pub async fn token_balance(
@@ -854,7 +890,7 @@ pub async fn block_destination(
     deployment: &Deployment,
     destination: AlloyAddress,
 ) {
-    let receipt = IShieldedPool::new(deployment.pool, harness.provider(DEPLOYER))
+    IShieldedPool::new(deployment.pool, harness.provider(DEPLOYER))
         .setBlockedDestination(destination, true)
         .send()
         .await
@@ -863,10 +899,6 @@ pub async fn block_destination(
         .await
         .expect("setBlockedDestination receipt");
     harness.sync_clock().await;
-    harness
-        .trace
-        .pool_call(PoolCall::BlockDestination(destination), &Ok(receipt))
-        .await;
 }
 
 pub struct ProvedDeposit {
@@ -904,7 +936,14 @@ pub async fn prove_deposit(
 ) -> Result<ProvedDeposit, shielded_pool_compliance::wallet::Error> {
     let built = subject
         .wallet
-        .build_deposit(&ctx.rpc, &ctx.clock, &ctx.audit, &ctx.rpc, request)
+        .build_deposit(
+            &ctx.rpc,
+            &ctx.clock,
+            &ctx.audit,
+            &ctx.rpc,
+            request,
+            &mut rand::rng(),
+        )
         .await?;
     Ok(ProvedDeposit {
         actor: subject.persona,
@@ -922,7 +961,14 @@ pub async fn prove_transfer(
 ) -> Result<ProvedTransfer, shielded_pool_compliance::wallet::Error> {
     let built = subject
         .wallet
-        .build_transfer(&ctx.rpc, &ctx.clock, &ctx.audit, &ctx.rpc, request)
+        .build_transfer(
+            &ctx.rpc,
+            &ctx.clock,
+            &ctx.audit,
+            &ctx.rpc,
+            request,
+            &mut rand::rng(),
+        )
         .await?;
     Ok(ProvedTransfer {
         actor: subject.persona,
@@ -940,7 +986,14 @@ pub async fn prove_withdraw(
 ) -> Result<ProvedWithdraw, shielded_pool_compliance::wallet::Error> {
     let built = subject
         .wallet
-        .build_withdraw(&ctx.rpc, &ctx.clock, &ctx.audit, &ctx.rpc, request)
+        .build_withdraw(
+            &ctx.rpc,
+            &ctx.clock,
+            &ctx.audit,
+            &ctx.rpc,
+            request,
+            &mut rand::rng(),
+        )
         .await?;
     Ok(ProvedWithdraw {
         actor: subject.persona,
@@ -1030,10 +1083,6 @@ pub async fn submit_deposit(
         send_pool_call(pool.deposit(params)).await
     };
     harness.sync_clock().await;
-    harness
-        .trace
-        .pool_call(PoolCall::Deposit(proved), &receipt)
-        .await;
     receipt
 }
 
@@ -1087,10 +1136,6 @@ pub async fn submit_transfer_with_encrypted_notes(
         send_pool_call(pool.transfer(params)).await
     };
     harness.sync_clock().await;
-    harness
-        .trace
-        .pool_call(PoolCall::Transfer(proved, &encrypted_notes), &receipt)
-        .await;
     receipt
 }
 
@@ -1123,10 +1168,6 @@ pub async fn submit_withdraw(
         send_pool_call(pool.withdraw(params)).await
     };
     harness.sync_clock().await;
-    harness
-        .trace
-        .pool_call(PoolCall::Withdraw(proved), &receipt)
-        .await;
     receipt
 }
 
@@ -1149,10 +1190,6 @@ pub async fn submit_withdraw_blocked(
         send_pool_call(pool.withdrawBlocked(params)).await
     };
     harness.sync_clock().await;
-    harness
-        .trace
-        .pool_call(PoolCall::WithdrawBlocked(proved), &receipt)
-        .await;
     receipt
 }
 
@@ -1182,10 +1219,6 @@ pub async fn claim_blocked_from(
         Err(error) => Err(error),
     };
     harness.sync_clock().await;
-    harness
-        .trace
-        .pool_call(PoolCall::Claim { caller }, &receipt)
-        .await;
     receipt
 }
 
@@ -1305,17 +1338,11 @@ pub fn assert_reverts_with<E: SolError>(error: &alloy::contract::Error) {
     );
 }
 
-/// The first epoch of a fresh attestation period at or after the host clock, so the
-/// cohort issued in it covers exactly `MAX_ATTESTATION_EPOCHS` epochs and the rollover
-/// test can name the lapse epoch without guessing.
+/// The first epoch of an attestation period, so the cohort issued in it covers exactly
+/// `MAX_ATTESTATION_EPOCHS` epochs and the rollover test can name the lapse epoch
+/// without guessing.
 pub fn base_epoch() -> u64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock after the unix epoch")
-        .as_secs();
-    let epoch = now / shielded_pool_compliance::EPOCH_SECONDS;
-    let period = epoch / shielded_pool_compliance::MAX_ATTESTATION_EPOCHS;
-    (period + 1) * shielded_pool_compliance::MAX_ATTESTATION_EPOCHS
+    BASE_EPOCH
 }
 
 pub fn to_crate_address(address: AlloyAddress) -> Address {
@@ -1342,10 +1369,13 @@ fn address_input(value: Bytes32) -> AlloyAddress {
 /// A cohort of `size` subjects with `members` among them. The cohort is the anonymity
 /// set, so padding it out to the registry's minimum with unrelated keys is the faithful
 /// shape rather than a formality.
+///
+/// The padding keys come from a fixed seed, so a traced cohort is the same on every run.
 pub fn cohort_with(members: &[OwnerPubkey], size: usize) -> Vec<OwnerPubkey> {
+    let rng = &mut ChaCha20Rng::seed_from_u64(0xc0407);
     let mut subjects: Vec<OwnerPubkey> = members.to_vec();
     while subjects.len() < size {
-        subjects.push(SpendingKey::random().derive_owner_pubkey());
+        subjects.push(SpendingKey::random(rng).derive_owner_pubkey());
     }
     subjects
 }
@@ -1360,12 +1390,12 @@ pub struct Stage {
 
 impl Stage {
     pub async fn open(epoch: u64) -> Self {
-        let harness = AnvilHarness::start();
+        let harness = AnvilHarness::start().await;
         harness.warp_to_epoch(epoch).await;
         let deployment = harness.deploy_all();
         harness.sync_clock().await;
 
-        let audit_key = trace::audit_key();
+        let audit_key = audit_key();
         let ctx = Ctx::new(&harness, &deployment, audit_key.public_key()).await;
         Self {
             harness,
@@ -1398,4 +1428,265 @@ pub async fn enroll(stage: &Stage, wallets: &[&TestWallet]) -> Cohort {
         wallet.observe_attestations(&leaves);
     }
     cohort
+}
+
+impl Stage {
+    /// Records `scenario`'s setup into a new run, exports the state it left when
+    /// `SHIELDED_POOL_COMPLIANCE_EXPORTS` is set, then proves and sends every move.
+    pub async fn play(&self, scenario: &'static Scenario) -> Run {
+        let mut run = self.setup(scenario).await;
+        for step in scenario.moves {
+            self.step(&mut run, step, prover()).await;
+        }
+        run
+    }
+
+    /// Attests a cohort with Alice and Bob among its keys and funds the operator, and
+    /// records both into a new run.
+    pub async fn setup(&self, scenario: &'static Scenario) -> Run {
+        let (harness, deployment) = (&self.harness, &self.deployment);
+        let mut run = Run::new(scenario, self.run_deployment());
+
+        add_attester(harness, deployment).await;
+        let minimum = min_cohort_size(harness, deployment).await;
+        let members = [
+            shielded_pool_compliance_core::scenario::ALICE.owner(),
+            shielded_pool_compliance_core::scenario::BOB.owner(),
+        ];
+        let subjects = cohort_with(&members, minimum.0 as usize);
+        let cohort = build_cohort(harness, deployment, subjects, Generation(1)).await;
+        let attested = submit_cohort(harness, deployment, &cohort)
+            .await
+            .expect("addAttestations");
+        run.onboard(&self.receipt(&attested).await);
+
+        let [mint, approve] =
+            mint_and_approve(harness, deployment, DEPLOYER, scenario.funding).await;
+        run.fund(&self.receipt(&mint).await, &self.receipt(&approve).await);
+
+        self.export(&run).await;
+        run
+    }
+
+    /// The contracts and the anvil accounts that play a persona.
+    pub fn run_deployment(&self) -> RunDeployment {
+        RunDeployment {
+            pool: self.deployment.pool,
+            registry: self.deployment.registry,
+            token: self.deployment.token,
+            operator: self.harness.account(DEPLOYER),
+            blocked_funds: self.harness.account(BLOCKED_FUNDS),
+            payee: self.harness.account(PAYEE),
+            sanctioned: self.harness.account(SANCTIONED),
+        }
+    }
+
+    /// Proves and sends one move with `prover`, and records its receipt or its refusal.
+    /// A landed `set-policy` moves the chain to the activation epoch.
+    pub async fn step(&self, run: &mut Run, step: &Move<'_>, prover: &dyn Prover) {
+        let call = match run.prepare(step).expect("the move prepares") {
+            Prepared::Prove(request) => {
+                let proof = prover.prove(request).expect("the witness proves");
+                run.call(&proof.proof).expect("a prepared move")
+            }
+            Prepared::Send(call) => call,
+            Prepared::Recorded(_) => return,
+        };
+        match self.send(&call).await {
+            Ok(receipt) => run.landed(&receipt).map(drop),
+            Err(revert) => run.refused(&revert).map(drop),
+        }
+        .expect("the trace has copy for the outcome");
+        if let Move::SetPolicy { activation } = step {
+            self.harness.warp_to_epoch(*activation).await;
+        }
+        self.harness.sync_clock().await;
+    }
+
+    /// Sends `call` from the account it names. The wallet simulates it first and does
+    /// not send a call the pool would refuse; that returns the revert data.
+    async fn send(&self, call: &Call) -> Result<Receipt, AlloyBytes> {
+        let index = (0..ANVIL_KEYS.len())
+            .find(|i| self.harness.account(*i) == call.from)
+            .expect("the caller is an anvil account");
+        let request = TransactionRequest::default()
+            .with_from(call.from)
+            .with_to(call.to)
+            .with_input(call.data.clone());
+        match self.harness.provider(index).send_transaction(request).await {
+            Ok(pending) => Ok(self
+                .receipt(&pending.get_receipt().await.expect("a receipt"))
+                .await),
+            Err(error) => Err(error
+                .as_error_resp()
+                .and_then(|e| e.as_revert_data())
+                .unwrap_or_else(|| panic!("not a revert: {error}"))),
+        }
+    }
+
+    /// A mined, successful transaction with its calldata, as the core takes it.
+    async fn receipt(&self, receipt: &TransactionReceipt) -> Receipt {
+        assert!(receipt.status(), "{} reverted", receipt.transaction_hash);
+        let input = self
+            .harness
+            .provider(DEPLOYER)
+            .get_transaction_by_hash(receipt.transaction_hash)
+            .await
+            .expect("eth_getTransactionByHash")
+            .expect("a mined transaction")
+            .input()
+            .clone();
+        Receipt {
+            tx_hash: receipt.transaction_hash,
+            block_number: receipt.block_number.expect("a mined receipt"),
+            gas_used: receipt.gas_used,
+            from: receipt.from,
+            to: receipt.to.expect("a call, not a deployment"),
+            input,
+            logs: receipt
+                .inner
+                .logs()
+                .iter()
+                .map(|log| log.inner.clone())
+                .collect(),
+        }
+    }
+
+    /// Writes `state/<scenario>.json`, the chain as setup left it, which the wasm
+    /// runner loads before it plays the moves; `deployment.json`, which `Run::resume` takes;
+    /// and each called contract's ABI and deployed code.
+    async fn export(&self, run: &Run) {
+        let Some(dir) = std::env::var_os(EXPORTS).map(PathBuf::from) else {
+            return;
+        };
+        let provider = self.harness.provider(DEPLOYER);
+        let contracts = dir.join("contracts");
+        fs::create_dir_all(&contracts).expect("create the contracts directory");
+        for (name, address) in [
+            ("ShieldedPool", self.deployment.pool),
+            ("AttestationRegistry", self.deployment.registry),
+            ("MockERC20", self.deployment.token),
+        ] {
+            let artifact =
+                project_root().join(format!("contracts/out/{name}.sol/{name}.json"));
+            let artifact: serde_json::Value =
+                serde_json::from_slice(&fs::read(artifact).expect("a forge artifact"))
+                    .expect("JSON");
+            let code = provider.get_code_at(address).await.expect("eth_getCode");
+            let exported = serde_json::json!({
+                "abi": artifact["abi"],
+                "deployedBytecode": code,
+            });
+            fs::write(contracts.join(format!("{name}.json")), exported.to_string())
+                .expect("write the contract");
+        }
+        let dump: String = provider
+            .raw_request(Cow::Borrowed("anvil_dumpState"), ())
+            .await
+            .expect("anvil_dumpState");
+        let gzip = hex::decode(dump.trim_start_matches("0x")).expect("hex");
+        let mut state: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_reader(flate2::read::GzDecoder::new(&gzip[..]))
+                .expect("gzipped JSON");
+        // The wasm runner loads the accounts; the block and transaction history is most of
+        // the dump.
+        state.retain(|key, _| {
+            matches!(key.as_str(), "block" | "accounts" | "best_block_number")
+        });
+        let states = dir.join("state");
+        fs::create_dir_all(&states).expect("create the state directory");
+        fs::write(
+            states.join(format!("{}.json", run.scenario().name)),
+            serde_json::to_string(&state).expect("serialize"),
+        )
+        .expect("write the state");
+        fs::write(
+            dir.join("deployment.json"),
+            serde_json::to_string_pretty(&self.run_deployment()).expect("serialize"),
+        )
+        .expect("write the deployment");
+    }
+}
+
+/// `persona`'s confidential mUSDC, in base units, after the last recorded step.
+pub fn confidential(run: &Run, persona: &str) -> String {
+    let step = run.recorder().steps().last().expect("a recorded step");
+    step.wallets[persona][0].amount.to_string()
+}
+
+/// Checks the trace. With `--features trace` it writes the file; without it, it
+/// compares the copy with the committed file and fails on any drift.
+pub fn finish(run: Run) {
+    let path = project_root()
+        .join("traces")
+        .join(format!("{}.jsonl", run.scenario().name));
+    let recorder = run.into_recorder();
+    if cfg!(feature = "trace") {
+        assert!(
+            !use_mock_proofs(),
+            "traces/ takes real proofs only; unset VCCM_USE_MOCK_PROOFS to record"
+        );
+        recorder
+            .finish(&path, open)
+            .expect("the trace checks and writes");
+    } else {
+        recorder.check(open).expect("the trace checks");
+        assert_same_words(&recorder, &path);
+    }
+}
+
+/// The words a re-record would change: titles, the summary, the simplifications, the
+/// terms, the chapters, each step's phase and plain copy, and every cell. The data around them
+/// changes on every run.
+fn words(header: &Header<'_>, steps: &[Step<'_>]) -> Vec<String> {
+    let mut words = vec![header.title.to_string(), header.summary.to_string()];
+    words.extend(header.simplifications.iter().map(ToString::to_string));
+    words.extend(
+        header
+            .terms
+            .iter()
+            .map(|t| format!("{}: {}", t.term, t.means)),
+    );
+    words.extend(header.chapters.iter().map(|c| {
+        format!(
+            "{} {}: {} {} {:?}",
+            c.id, c.title, c.preview, c.recap, c.steps
+        )
+    }));
+    for step in steps {
+        words.push(step.title.to_string());
+        words.push(format!("{:?}", step.phase));
+        if let Some(plain) = &step.plain {
+            words.push(plain.title.to_string());
+            words.push(plain.body.to_string());
+            words.extend(
+                plain
+                    .label
+                    .iter()
+                    .chain(&plain.command)
+                    .map(ToString::to_string),
+            );
+            words.extend(plain.sees.iter().map(|(o, s)| format!("{o} sees: {s}")));
+        }
+        for (observer, row) in &step.observations {
+            for (field, cell) in row {
+                words.push(format!("{observer}.{field}: {:?} {}", cell.level, cell.why));
+            }
+        }
+    }
+    words
+}
+
+/// Fails when `core/src/trace.rs` no longer says what the committed trace says.
+fn assert_same_words(recorder: &Recorder<'_>, path: &std::path::Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let committed = trace_recorder::parse(&text).expect("the committed trace parses");
+    assert_eq!(
+        words(recorder.header(), recorder.steps()),
+        words(&committed.header, &committed.steps),
+        "{} is stale: re-record it with --features trace",
+        path.display()
+    );
 }

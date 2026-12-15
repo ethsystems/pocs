@@ -78,7 +78,7 @@ async fn crossing_the_aggregate_threshold_sets_the_flag_in_the_committed_note() 
                 inputs: [
                     change,
                     OwnedNote {
-                        note: Note::zero(token, alice_owner),
+                        note: Note::zero(token, alice_owner, &mut rand::rng()),
                         leaf_index: LeafIndex(0),
                     },
                 ],

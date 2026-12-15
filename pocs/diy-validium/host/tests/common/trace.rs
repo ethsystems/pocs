@@ -228,10 +228,18 @@ fn na(why: &str) -> Seen {
 }
 
 /// The step's copy for a reader who does not know the protocol (SPEC Section 5.7).
-fn plain(title: String, body: String, sees: &[(&'static str, String)]) -> Option<Plain<'static>> {
+fn plain(
+    title: String,
+    body: String,
+    label: &'static str,
+    command: Option<String>,
+    sees: &[(&'static str, String)],
+) -> Option<Plain<'static>> {
     Some(Plain {
         title: title.into(),
         body: body.into(),
+        label: Some(label.into()),
+        command: command.map(Into::into),
         sees: sees
             .iter()
             .map(|(observer, sentence)| ((*observer).into(), sentence.clone().into()))
@@ -357,6 +365,17 @@ impl Tracer {
         self.cast.contains(&Who::Auditor)
     }
 
+    fn with_auditor(
+        &self,
+        mut sees: Vec<(&'static str, String)>,
+        auditor: String,
+    ) -> Vec<(&'static str, String)> {
+        if self.has_auditor() {
+            sees.push((AUDITOR, auditor));
+        }
+        sees
+    }
+
     fn address(&self, who: Who) -> Address {
         self.addresses[&who]
     }
@@ -453,10 +472,21 @@ impl Tracer {
                     "The operator puts the contracts on the chain with the account root of its private ledger, which already credits Alice for the {} she will deposit. The balances stay with the operator.",
                     mtk(ALICE_DEPOSIT)
                 ),
-                &[(
-                    PUBLIC,
-                    "The public sees the contracts and the account root, but no balance or account.".into(),
-                )],
+                "Set up",
+                None,
+                &self.with_auditor(
+                    vec![
+                        (
+                            PUBLIC,
+                            "The public sees the contracts and the account root, but no balance or account.".into(),
+                        ),
+                        (
+                            OPERATOR,
+                            "The operator knows every starting balance and which account keys are on the allowlist, because it built both.".into(),
+                        ),
+                    ],
+                    "The auditor sees what the public sees: the contracts and the account root, but no balance or account.".into(),
+                ),
             ),
             artifacts,
             Views {
@@ -513,7 +543,21 @@ impl Tracer {
                     "The operator issues {} of the test token to {h}'s public address so there is something to deposit. In production these tokens already exist.",
                     mtk(amount)
                 ),
-                &[],
+                "Fund",
+                None,
+                &self.with_auditor(
+                    vec![
+                        (
+                            PUBLIC,
+                            format!("The public sees {} minted to {h}'s address and {h}'s approval for the bridge to take it.", mtk(amount)),
+                        ),
+                        (
+                            OPERATOR,
+                            "The operator sees the same mint and approval as the public.".into(),
+                        ),
+                    ],
+                    "The auditor sees the same mint and approval as the public.".into(),
+                ),
             ),
             vec![mint_tx, approve_tx],
             Views {
@@ -611,10 +655,21 @@ impl Tracer {
                 format!(
                     "{h} moves {a} from a public address into the private ledger. The bridge first checks a proof that the account key is on the allowlist, and the proof does not show which entry it is."
                 ),
-                &[(
-                    PUBLIC,
-                    format!("The public sees {h}'s address deposit {a} and the account key it is for, but not where that account sits in the private ledger."),
-                )],
+                "Deposit",
+                (phase == Phase::Flow).then(|| format!("Deposit {a} into the private ledger")),
+                &self.with_auditor(
+                    vec![
+                        (
+                            PUBLIC,
+                            format!("The public sees {h}'s address deposit {a} and the account key it is for, but not where that account sits in the private ledger. With no earlier deposit to that key, it can take the account's balance to be {a}."),
+                        ),
+                        (
+                            OPERATOR,
+                            format!("The operator sees the deposit and credits {a} to {h}'s account, so it knows the full balance and which address paid it in."),
+                        ),
+                    ],
+                    format!("The auditor sees what the public sees: {h}'s address deposit {a} and the account key it is for, but not where that account sits in the private ledger. With no earlier deposit to that key, it can take the account's balance to be {a}."),
+                ),
             ),
             artifacts,
             Views {
@@ -658,10 +713,18 @@ impl Tracer {
                 format!(
                     "{s} copies Alice's allowlist proof and tries to deposit to her own account key, which is not on the allowlist. The proof covers Alice's key only, so the bridge refuses the deposit and no tokens move."
                 ),
-                &[(
-                    PUBLIC,
-                    "The public sees nothing: the refused deposit is never sent.".into(),
-                )],
+                "Refused deposit",
+                Some("Deposit with Alice's copied proof".into()),
+                &[
+                    (
+                        PUBLIC,
+                        "The public sees nothing: the refused deposit is never sent.".into(),
+                    ),
+                    (
+                        OPERATOR,
+                        "The operator sees nothing: the refused deposit is never sent.".into(),
+                    ),
+                ],
             ),
             vec![tx],
             Views {
@@ -751,10 +814,18 @@ impl Tracer {
             plain(
                 format!("{f} pays {t} {a}"),
                 "The operator updates both accounts in the private ledger and posts a proof that the update is valid. The chain receives only the old and new account roots, so it does not learn who paid whom or how much.".into(),
-                &[(
-                    PUBLIC,
-                    format!("The public sees that the private ledger changed, but not the payee or the amount. With one deposit in this run, it can guess that {f} paid."),
-                )],
+                "Pay",
+                Some(format!("Pay {t} {a}")),
+                &[
+                    (
+                        PUBLIC,
+                        format!("The public sees that the private ledger changed, but not the payee or the amount. With one deposit in this run, it can guess that {f} paid."),
+                    ),
+                    (
+                        OPERATOR,
+                        format!("The operator sees that {f} paid {t} {a} and holds both new balances in its records."),
+                    ),
+                ],
             ),
             artifacts,
             Views {
@@ -798,10 +869,18 @@ impl Tracer {
                 format!(
                     "{b} tries to resubmit the proof of Alice's payment. The account root has already moved past it, so the contract refuses the proof and the payment cannot be applied twice."
                 ),
-                &[(
-                    PUBLIC,
-                    "The public sees nothing: the refused replay is never sent.".into(),
-                )],
+                "Refused replay",
+                Some("Resubmit the proof of Alice's payment".into()),
+                &[
+                    (
+                        PUBLIC,
+                        "The public sees nothing: the refused replay is never sent.".into(),
+                    ),
+                    (
+                        OPERATOR,
+                        "The operator sees nothing: the refused replay is never sent.".into(),
+                    ),
+                ],
             ),
             vec![tx],
             Views {
@@ -885,10 +964,18 @@ impl Tracer {
                 format!(
                     "The bridge pays {a} to {h}'s public address after it checks a proof that the account holds at least that much. The proof lowers the balance in the private ledger without showing it."
                 ),
-                &[(
-                    PUBLIC,
-                    format!("The public sees {a} paid to {h}'s address and can tie it to the deposit from that address. With no other activity in this run, it can work out the balance left."),
-                )],
+                "Withdraw",
+                Some(format!("Withdraw {a} to your address")),
+                &[
+                    (
+                        PUBLIC,
+                        format!("The public sees {a} paid to {h}'s address and can tie it to the deposit from that address. With no other activity in this run, it can work out the balance left."),
+                    ),
+                    (
+                        OPERATOR,
+                        format!("The operator sees {a} paid to {h}'s address and knows from its records how much the account still holds."),
+                    ),
+                ],
             ),
             artifacts,
             Views {
@@ -967,10 +1054,18 @@ impl Tracer {
                 format!(
                     "{h} sends a withdrawal proof to the bridge without the operator. The bridge checks it, records the request and gives the operator one day to pay it."
                 ),
-                &[(
-                    PUBLIC,
-                    format!("The public sees {h}'s address ask for {a} to be paid to it."),
-                )],
+                "Request",
+                Some(format!("Ask the bridge for {a}")),
+                &[
+                    (
+                        PUBLIC,
+                        format!("The public sees {h}'s address ask for {a} to be paid to it."),
+                    ),
+                    (
+                        OPERATOR,
+                        format!("The operator sees {h}'s address ask for {a} and the one-day deadline to pay it, and knows the account's balance from its records."),
+                    ),
+                ],
             ),
             artifacts,
             Views {
@@ -1065,10 +1160,16 @@ impl Tracer {
                 format!(
                     "{h} gives the auditor a proof that the balance is at least {th}. The proof is tied to {h}'s account and to this auditor, and it does not show the balance."
                 ),
+                "Disclose",
+                Some(format!("Send the auditor proof of at least {th}")),
                 &[
                     (
                         AUDITOR,
                         format!("The auditor learns that {h}'s balance is at least {th}, but not the balance."),
+                    ),
+                    (
+                        OPERATOR,
+                        format!("The operator sees nothing: the proof goes straight to the auditor. It already knows {h}'s balance from its records."),
                     ),
                     (
                         PUBLIC,
@@ -1161,10 +1262,22 @@ impl Tracer {
                 format!(
                     "The auditor submits the proof to the chain, which checks it against the account root it holds. The record shows that an account met a {th} threshold for this auditor, and names neither the account nor its balance."
                 ),
-                &[(
-                    PUBLIC,
-                    format!("The public sees that an account met a {th} threshold for this auditor. With one {d} deposit in this run and no posted transfer, it can tell the account is {h}'s.", d = mtk(ALICE_DEPOSIT)),
-                )],
+                "Verify",
+                Some(format!("Check {h}'s proof on the chain")),
+                &[
+                    (
+                        AUDITOR,
+                        format!("The auditor sees the chain accept {h}'s proof of at least {th}, and still does not learn the balance."),
+                    ),
+                    (
+                        OPERATOR,
+                        format!("The operator sees that an account met a {th} threshold for this auditor. Only {h}'s account in its records holds that much, so it can tell the proof is hers."),
+                    ),
+                    (
+                        PUBLIC,
+                        format!("The public sees that an account met a {th} threshold for this auditor. With one {d} deposit in this run and no posted transfer, it can tell the account is {h}'s.", d = mtk(ALICE_DEPOSIT)),
+                    ),
+                ],
             ),
             vec![tx],
             Views {
@@ -1198,7 +1311,12 @@ impl Tracer {
             plain(
                 "The bridge freezes after the operator goes quiet".into(),
                 "The operator has posted no proof to the bridge for seven days, so anyone may freeze it. A frozen bridge takes no more deposits or proofs, and each account holder can reclaim tokens directly.".into(),
-                &[(PUBLIC, "The public sees that the bridge is frozen.".into())],
+                "Freeze",
+                Some("Freeze the bridge".into()),
+                &[
+                    (PUBLIC, "The public sees that the bridge is frozen.".into()),
+                    (OPERATOR, "The operator sees that the bridge is frozen.".into()),
+                ],
             ),
         )
     }
@@ -1217,7 +1335,12 @@ impl Tracer {
             plain(
                 "The bridge freezes when the deadline passes".into(),
                 "The operator did not pay the request within a day, so anyone may freeze the bridge. This stops an operator from blocking one customer's exit while it keeps running.".into(),
-                &[(PUBLIC, "The public sees that the bridge is frozen.".into())],
+                "Freeze",
+                Some("Freeze the bridge".into()),
+                &[
+                    (PUBLIC, "The public sees that the bridge is frozen.".into()),
+                    (OPERATOR, "The operator sees that the bridge is frozen.".into()),
+                ],
             ),
         )
     }
@@ -1317,10 +1440,18 @@ impl Tracer {
                 format!(
                     "{h} shows the bridge the account record, which the bridge checks against the last account root before it pays {a}. {h} gives up privacy for this account to get the tokens back without the operator."
                 ),
-                &[(
-                    PUBLIC,
-                    format!("The public sees {h}'s account key, the full balance of {a} and the address paid."),
-                )],
+                "Reclaim",
+                Some(format!("Reclaim {a} from the bridge")),
+                &[
+                    (
+                        PUBLIC,
+                        format!("The public sees {h}'s account key, the full balance of {a} and the address paid."),
+                    ),
+                    (
+                        OPERATOR,
+                        format!("The operator sees {h}'s account key, the full balance of {a} and the address paid, which match its own records."),
+                    ),
+                ],
             ),
             vec![tx, operator_table(table_id, table)],
             Views {
@@ -1358,10 +1489,18 @@ impl Tracer {
                 format!(
                     "{c} tries to submit a copy of {h}'s claim from her own address. The bridge pays a claim only to the address that made the account's deposit, so it refuses {c} and no tokens move."
                 ),
-                &[(
-                    PUBLIC,
-                    "The public sees nothing: the refused claim is never sent.".into(),
-                )],
+                "Refused claim",
+                Some(format!("Submit a copy of {h}'s claim")),
+                &[
+                    (
+                        PUBLIC,
+                        "The public sees nothing: the refused claim is never sent.".into(),
+                    ),
+                    (
+                        OPERATOR,
+                        "The operator sees nothing: the refused claim is never sent.".into(),
+                    ),
+                ],
             ),
             vec![tx],
             Views {
@@ -1631,6 +1770,7 @@ impl Tracer {
                     means: (*means).into(),
                 })
                 .collect(),
+            chapters: Vec::new(),
         }
     }
 
@@ -1833,6 +1973,8 @@ fn words(header: &Header<'_>, steps: &[Step<'_>]) -> Vec<String> {
         if let Some(plain) = &step.plain {
             words.push(plain.title.to_string());
             words.push(plain.body.to_string());
+            words.extend(plain.label.iter().map(ToString::to_string));
+            words.extend(plain.command.iter().map(ToString::to_string));
             words.extend(plain.sees.iter().map(|(o, s)| format!("{o} sees: {s}")));
         }
         for (observer, row) in &step.observations {

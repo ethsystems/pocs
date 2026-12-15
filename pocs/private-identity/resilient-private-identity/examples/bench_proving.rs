@@ -26,7 +26,6 @@ use resilient_private_identity::{
     },
     domain::voprf::{aggregate, blind, hash_to_curve, unblind, verify_dleq},
     ports::{
-        merkle::MerkleStore,
         mpc::{BlindEvaluateRequest, MpcNetwork},
         proof::ProofBackend,
     },

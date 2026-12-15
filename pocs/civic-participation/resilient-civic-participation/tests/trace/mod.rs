@@ -49,6 +49,7 @@ use trace_recorder::{
     BalanceKind,
     Cell,
     Chain,
+    Chapter,
     CircuitDef,
     Event,
     Field,
@@ -105,7 +106,24 @@ pub struct Scenario {
     pub simplifications: &'static [&'static str],
     /// The declared terms this scenario's plain copy uses, from `TERMS`.
     pub terms: &'static [&'static str],
+    /// `OPEN_AND_SIGN`, then the chapter of every later flow step.
+    pub chapters: &'static [ChapterCopy; 2],
 }
+
+/// A chapter's words.
+pub struct ChapterCopy {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub preview: &'static str,
+    pub recap: &'static str,
+}
+
+pub const OPEN_AND_SIGN: ChapterCopy = ChapterCopy {
+    id: "open-and-sign",
+    title: "Open and sign",
+    preview: "The organizer opens a petition with a bounty, and six enrolled people sign it.",
+    recap: "Six people signed, three in each class. The public has seen only the rules and the bounty; the relayer holds the signatures and sees each one's class, but not who made it.",
+};
 
 /// Every declared term, for scenarios that publish, wait out the dispute window and close.
 pub const ALL_TERMS: &[&str] = &[
@@ -148,6 +166,10 @@ struct RefusalCopy {
     unsent: &'static str,
     /// What the public learns from the step.
     sees: &'static str,
+    label: &'static str,
+    command: &'static str,
+    relayer_sees: &'static str,
+    issuer_sees: &'static str,
 }
 
 impl Refusal {
@@ -162,6 +184,10 @@ impl Refusal {
                 body: "The relayer tries to post the same six signatures a second time. The petition contract takes a batch only if it starts from the current count, so the copy is refused and the six signatures count once.",
                 unsent: "The resend repeats the published batch, so this stays as that batch left it; the relayer's wallet simulated the resend and did not broadcast it.",
                 sees: "The public learns nothing new: the wallet checked the call first and did not send it.",
+                label: "Refused resend",
+                command: "Post the same batch again",
+                relayer_sees: "The relayer learns nothing new: the wallet checked the call first and did not send it.",
+                issuer_sees: "The credential issuer learns nothing new: the wallet checked the call first and did not send it. From the first batch it can still tell that everyone it enrolled signed, but not which record is whose.",
             },
             Self::LateBatch => RefusalCopy {
                 actor: &RELAYER,
@@ -172,6 +198,10 @@ impl Refusal {
                 body: "The relayer tries to post the six signatures after the signing period has ended. The petition contract takes batches only while signing is open, so none of these signatures count.",
                 unsent: "The relayer's wallet simulated publishBatch and did not broadcast it, so only the RPC node saw it; mined and reverted, its calldata would show every record's nullifier, identity_tag and class_tag in blsFields.",
                 sees: "The public sees nothing: the wallet checked the call first and did not send it, so no signature from this petition reaches the chain.",
+                label: "Refused batch",
+                command: "Post the six signatures after signing has closed",
+                relayer_sees: "The relayer still holds the six signatures and their classes, so it can count three in each class. It cannot tell who made any of them.",
+                issuer_sees: "The credential issuer sees nothing: the wallet checked the call first and did not send it, so no signature from this petition reaches the chain.",
             },
             Self::EarlyResolve => RefusalCopy {
                 actor: &RESOLVER,
@@ -182,6 +212,10 @@ impl Refusal {
                 body: "The resolver tries to settle the result while the dispute window is still open. The petition contract takes a result only after the window ends, so the attempt is refused and the bounty stays locked.",
                 unsent: "The resolver's wallet simulated resolve and did not broadcast it; mined and reverted, its calldata would show b and b_per_class, which counting class_tag across the published records against classThresholds already gives.",
                 sees: "The public learns nothing new: the wallet checked the call first and did not send it. The public can already work out the result from the posted signatures and the targets.",
+                label: "Refused settlement",
+                command: "Settle the petition during the dispute window",
+                relayer_sees: "The relayer learns nothing new: the wallet checked the call first and did not send it. Like the public, it can already work out the result from the posted signatures and the targets.",
+                issuer_sees: "The credential issuer learns nothing new: the wallet checked the call first and did not send it. Like the public, it can already work out the result from the posted signatures and the targets.",
             },
             Self::EarlyMarkUnresolved => RefusalCopy {
                 actor: &ORGANIZER,
@@ -192,6 +226,10 @@ impl Refusal {
                 body: "When the dispute window ends, the resolver gets one hour in which only a valid result can close the petition. The organizer's request to take the bounty back in that hour is refused.",
                 unsent: "The organizer's wallet simulated markUnresolved and did not broadcast it; its calldata holds only the petition id.",
                 sees: "The public learns nothing new: the wallet checked the call first and did not send it.",
+                label: "Refused reclaim",
+                command: "Take back the bounty during the resolver's grace hour",
+                relayer_sees: "The relayer learns nothing new: the wallet checked the call first and did not send it.",
+                issuer_sees: "The credential issuer learns nothing new: the wallet checked the call first and did not send it.",
             },
         }
     }
@@ -303,6 +341,7 @@ pub struct Tracer {
     token: AlloyAddress,
     accounts: [AlloyAddress; 4],
     mock_verifier: bool,
+    chapters: &'static [ChapterCopy; 2],
     /// The publishBatch transaction and the batch state, once a batch lands.
     published: Option<[u32; 2]>,
 }
@@ -322,6 +361,7 @@ impl Tracer {
             "traces/ takes real verifiers only; set USE_MOCK_VERIFIER=false to record"
         );
         let name = scenario.name;
+        let chapters = scenario.chapters;
         let recorder = Recorder::new(header(scenario, token, accounts, mock_verifier));
         recorder.check(open).expect("the trace header checks");
         Self {
@@ -331,6 +371,7 @@ impl Tracer {
             token,
             accounts: accounts.addresses(),
             mock_verifier,
+            chapters,
             published: None,
         }
     }
@@ -369,7 +410,22 @@ impl Tracer {
             plain: plain(
                 "The organizer gets test dollars for the bounty",
                 "The organizer issues itself 1,000 mUSDC of a test stablecoin and allows the petition contract to take that amount. A real organizer pays the bounty from funds it already holds.",
-                &[],
+                "Fund bounty",
+                None,
+                &[
+                    (
+                        PUBLIC,
+                        "The public sees the organizer receive 1,000 mUSDC and allow the petition contract to take it.",
+                    ),
+                    (
+                        RELAYER_VIEW,
+                        "The relayer, like the public, sees the organizer receive 1,000 mUSDC and allow the petition contract to take it.",
+                    ),
+                    (
+                        ISSUER_VIEW,
+                        "The credential issuer, like the public, sees the organizer receive 1,000 mUSDC and allow the petition contract to take it.",
+                    ),
+                ],
             ),
             roles: BTreeMap::new(),
             artifacts: vec![mint, approve],
@@ -423,10 +479,22 @@ impl Tracer {
             plain: plain(
                 "Six people enroll with the credential issuer",
                 "Each person sends the credential issuer a fingerprint of their attributes, their class among them, and the issuer adds it to its list. The fingerprint hides the attributes, so the issuer cannot read anyone's class.",
-                &[(
-                    ISSUER_VIEW,
-                    "The credential issuer knows who enrolled, but sees only a fingerprint of each person's attributes.",
-                )],
+                "Enroll",
+                None,
+                &[
+                    (
+                        PUBLIC,
+                        "The public sees nothing of anyone's attributes: the list stays with the credential issuer, and only a short summary of it is published later.",
+                    ),
+                    (
+                        RELAYER_VIEW,
+                        "The relayer, like the public, sees nothing of anyone's attributes or class.",
+                    ),
+                    (
+                        ISSUER_VIEW,
+                        "The credential issuer knows who enrolled, but sees only a fingerprint of each person's attributes.",
+                    ),
+                ],
             ),
             roles: BTreeMap::new(),
             artifacts: vec![state],
@@ -499,10 +567,22 @@ impl Tracer {
             plain: plain(
                 "The organizer opens a petition with a bounty",
                 &format!("The organizer publishes the eligibility rule, the two classes it counts and a target of {first} signatures in class 826 and {second} in class 840, and locks 1,000 mUSDC in the petition contract as a reward for whoever settles the result. Everyone can read the rules before anyone signs."),
-                &[(
-                    PUBLIC,
-                    "The public sees the eligibility rule, the classes, the targets and the 1,000 mUSDC bounty.",
-                )],
+                "Open",
+                Some("Open the petition with a 1,000 mUSDC bounty"),
+                &[
+                    (
+                        PUBLIC,
+                        "The public sees the eligibility rule, the classes, the targets and the 1,000 mUSDC bounty.",
+                    ),
+                    (
+                        RELAYER_VIEW,
+                        "The relayer, like the public, sees the eligibility rule, the classes, the targets and the 1,000 mUSDC bounty.",
+                    ),
+                    (
+                        ISSUER_VIEW,
+                        "The credential issuer, like the public, sees the eligibility rule, the classes, the targets and the 1,000 mUSDC bounty.",
+                    ),
+                ],
             ),
             roles: BTreeMap::new(),
             artifacts: vec![tx],
@@ -607,6 +687,8 @@ impl Tracer {
                 &format!(
                     "Signer {n} proves that they meet the eligibility rule and belong to class {class}, without showing who they are or any other attribute, and hands the signature to the relayer. The relayer posts signatures in batches, so no signer needs an account on the chain."
                 ),
+                &format!("Sign {n}"),
+                Some(&format!("Sign the petition in class {class}")),
                 &[
                     (
                         PUBLIC,
@@ -615,6 +697,10 @@ impl Tracer {
                     (
                         RELAYER_VIEW,
                         "The relayer receives the signature and its class, but not the signer's identity or other attributes, provided the signer reaches it over an anonymous network.",
+                    ),
+                    (
+                        ISSUER_VIEW,
+                        "The credential issuer sees nothing: the signature goes only to the relayer.",
                     ),
                 ],
             ),
@@ -744,10 +830,16 @@ impl Tracer {
             plain: plain(
                 "The relayer posts six signatures in one transaction",
                 "The relayer combines the six signatures into one proof and posts it in a single transaction, with the signature records attached as a blob. One proof for the batch keeps the cost per signature low, and the attached records let anyone recount the result.",
+                "Post batch",
+                Some("Post the six signatures in one transaction"),
                 &[
                     (
                         PUBLIC,
                         "The public sees six signature records, each with its class, and can count three in class 826 and three in class 840. It cannot tell who made any record.",
+                    ),
+                    (
+                        RELAYER_VIEW,
+                        "The relayer already holds the six signatures and their classes, and still cannot tell who made any of them.",
                     ),
                     (
                         ISSUER_VIEW,
@@ -858,10 +950,22 @@ impl Tracer {
             plain: plain(
                 "The resolver settles the petition and is paid",
                 &format!("After the dispute window, the resolver recounts the signature records and proves the result: {outcome}, so the petition {verdict}. The petition contract checks the proof, records the result and pays the 1,000 mUSDC bounty to the resolver."),
-                &[(
-                    PUBLIC,
-                    &format!("The public sees that {outcome}, and that the resolver received 1,000 mUSDC. It learns nothing new about any signer."),
-                )],
+                "Settle",
+                Some("Settle the petition and claim the 1,000 mUSDC bounty"),
+                &[
+                    (
+                        PUBLIC,
+                        &format!("The public sees that {outcome}, and that the resolver received 1,000 mUSDC. It learns nothing new about any signer."),
+                    ),
+                    (
+                        RELAYER_VIEW,
+                        &format!("The relayer, like the public, sees that {outcome}, and that the resolver received 1,000 mUSDC. It learns nothing new about any signer."),
+                    ),
+                    (
+                        ISSUER_VIEW,
+                        &format!("The credential issuer, like the public, sees that {outcome}, and that the resolver received 1,000 mUSDC. It learns nothing new about any signer."),
+                    ),
+                ],
             ),
             roles: BTreeMap::new(),
             artifacts: vec![proof, tx],
@@ -992,7 +1096,17 @@ impl Tracer {
             action: "reject".into(),
             title: copy.title.into(),
             phase: Phase::Flow,
-            plain: plain(copy.plain_title, copy.body, &[(PUBLIC, copy.sees)]),
+            plain: plain(
+                copy.plain_title,
+                copy.body,
+                copy.label,
+                Some(copy.command),
+                &[
+                    (PUBLIC, copy.sees),
+                    (RELAYER_VIEW, copy.relayer_sees),
+                    (ISSUER_VIEW, copy.issuer_sees),
+                ],
+            ),
             roles: BTreeMap::new(),
             artifacts: vec![tx],
             observations: Views {
@@ -1052,10 +1166,22 @@ impl Tracer {
             plain: plain(
                 "The organizer takes back the unclaimed bounty",
                 "No one settled the result by the end of the grace hour, so the petition closes without an outcome. The petition contract returns the bounty less a small fee that it pays to whoever closes the petition; the organizer closed it, so all 1,000 mUSDC come back to the organizer.",
-                &[(
-                    PUBLIC,
-                    "The public sees that the petition has no outcome and that 1,000 mUSDC went back to the organizer.",
-                )],
+                "Reclaim",
+                Some("Close the petition and take back the 1,000 mUSDC bounty"),
+                &[
+                    (
+                        PUBLIC,
+                        "The public sees that the petition has no outcome and that 1,000 mUSDC went back to the organizer.",
+                    ),
+                    (
+                        RELAYER_VIEW,
+                        "The relayer, like the public, sees that the petition has no outcome and that 1,000 mUSDC went back to the organizer.",
+                    ),
+                    (
+                        ISSUER_VIEW,
+                        "The credential issuer, like the public, sees that the petition has no outcome and that 1,000 mUSDC went back to the organizer.",
+                    ),
+                ],
             ),
             roles: BTreeMap::new(),
             artifacts: vec![tx],
@@ -1073,7 +1199,8 @@ impl Tracer {
     /// Checks the trace as a consumer would. Under `--features trace` it then writes it;
     /// otherwise it fails if the words differ from the committed trace, which is then
     /// stale.
-    pub fn finish(self) {
+    pub fn finish(mut self) {
+        self.chapter();
         assert_terms_used(&self.recorder);
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("traces")
@@ -1087,6 +1214,36 @@ impl Tracer {
         self.recorder
             .finish(&path, open)
             .expect("the trace checks and writes");
+    }
+
+    /// Opening and signing make the first chapter; every later flow step, the second.
+    fn chapter(&mut self) {
+        let flow: Vec<(usize, bool)> = self
+            .recorder
+            .steps()
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step.phase == Phase::Flow)
+            .map(|(i, step)| (i, matches!(step.action.as_ref(), "register" | "sign")))
+            .collect();
+        let pick = |open: bool| {
+            flow.iter()
+                .filter(|(_, o)| *o == open)
+                .map(|(i, _)| *i)
+                .collect()
+        };
+        self.recorder.header_mut().chapters = self
+            .chapters
+            .iter()
+            .zip([pick(true), pick(false)])
+            .map(|(copy, steps)| Chapter {
+                id: copy.id.into(),
+                title: copy.title.into(),
+                preview: copy.preview.into(),
+                recap: copy.recap.into(),
+                steps,
+            })
+            .collect();
     }
 
     async fn push(&mut self, mut step: Step<'static>) {
@@ -1181,10 +1338,18 @@ fn na(why: &'static str) -> Cell<'static> {
 }
 
 /// A step's copy for a reader who does not know the protocol (SPEC Section 5.7).
-fn plain(title: &str, body: &str, sees: &[(&str, &str)]) -> Option<Plain<'static>> {
+fn plain(
+    title: &str,
+    body: &str,
+    label: &str,
+    command: Option<&str>,
+    sees: &[(&str, &str)],
+) -> Option<Plain<'static>> {
     Some(Plain {
         title: title.to_string().into(),
         body: body.to_string().into(),
+        label: Some(label.to_string().into()),
+        command: command.map(|c| c.to_string().into()),
         sees: sees
             .iter()
             .map(|(observer, sentence)| {
@@ -1226,12 +1391,19 @@ fn words(header: &Header<'_>, steps: &[Step<'_>]) -> Vec<String> {
             .iter()
             .map(|t| format!("{}: {}", t.term, t.means)),
     );
+    words.extend(header.chapters.iter().map(|c| {
+        format!(
+            "{} {}: {} {} {:?}",
+            c.id, c.title, c.preview, c.recap, c.steps
+        )
+    }));
     for step in steps {
         words.push(step.title.to_string());
         words.push(format!("{:?}", step.phase));
         if let Some(plain) = &step.plain {
             words.push(plain.title.to_string());
             words.push(plain.body.to_string());
+            words.push(format!("{:?} {:?}", plain.label, plain.command));
             words.extend(plain.sees.iter().map(|(o, s)| format!("{o} sees: {s}")));
         }
         for (observer, row) in &step.observations {
@@ -1584,6 +1756,7 @@ fn header(
                 }
             })
             .collect(),
+        chapters: Vec::new(),
     }
 }
 

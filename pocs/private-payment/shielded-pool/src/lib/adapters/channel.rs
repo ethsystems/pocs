@@ -266,20 +266,20 @@ mod tests {
         let system = ChannelSystem::new();
 
         // Create two participants
-        let alice_vk = ViewingKey::random();
+        let alice_vk = ViewingKey::random(&mut rand::rng());
         let alice_vpk = alice_vk.derive_viewing_pubkey();
         let alice_channel = system.create_channel(alice_vpk.clone()).await;
 
-        let bob_vk = ViewingKey::random();
+        let bob_vk = ViewingKey::random(&mut rand::rng());
         let bob_vpk = bob_vk.derive_viewing_pubkey();
         let bob_channel = system.create_channel(bob_vpk.clone()).await;
 
         // Create a test note
-        let sk = SpendingKey::random();
+        let sk = SpendingKey::random(&mut rand::rng());
         let pk = sk.derive_owner_pubkey();
-        let note = Note::new(Address::ZERO, U256::from(1000u64), pk);
+        let note = Note::new(Address::ZERO, U256::from(1000u64), pk, &mut rand::rng());
         let commitment = note.commitment();
-        let encrypted = encrypt_note(&note, &bob_vpk);
+        let encrypted = encrypt_note(&note, &bob_vpk, &mut rand::rng());
 
         // Alice sends to Bob
         alice_channel
@@ -297,19 +297,19 @@ mod tests {
         let registry = ChannelRegistry::new();
 
         // Alice registers first; her channel is handed out before Bob exists
-        let alice_vk = ViewingKey::random();
+        let alice_vk = ViewingKey::random(&mut rand::rng());
         let alice_vpk = alice_vk.derive_viewing_pubkey();
         let alice_channel = registry.register(&alice_vpk).await;
 
-        let bob_vk = ViewingKey::random();
+        let bob_vk = ViewingKey::random(&mut rand::rng());
         let bob_vpk = bob_vk.derive_viewing_pubkey();
         let bob_channel = registry.register(&bob_vpk).await;
 
-        let sk = SpendingKey::random();
+        let sk = SpendingKey::random(&mut rand::rng());
         let pk = sk.derive_owner_pubkey();
-        let note = Note::new(Address::ZERO, U256::from(1000u64), pk);
+        let note = Note::new(Address::ZERO, U256::from(1000u64), pk, &mut rand::rng());
         let commitment = note.commitment();
-        let encrypted = encrypt_note(&note, &bob_vpk);
+        let encrypted = encrypt_note(&note, &bob_vpk, &mut rand::rng());
 
         // Alice sends to Bob through the channel register returned
         alice_channel
@@ -326,7 +326,7 @@ mod tests {
     async fn test_channel_receive_empty() {
         let system = ChannelSystem::new();
 
-        let vk = ViewingKey::random();
+        let vk = ViewingKey::random(&mut rand::rng());
         let vpk = vk.derive_viewing_pubkey();
         let channel = system.create_channel(vpk).await;
 
@@ -339,19 +339,19 @@ mod tests {
     async fn test_channel_unknown_recipient() {
         let system = ChannelSystem::new();
 
-        let alice_vk = ViewingKey::random();
+        let alice_vk = ViewingKey::random(&mut rand::rng());
         let alice_vpk = alice_vk.derive_viewing_pubkey();
         let alice_channel = system.create_channel(alice_vpk).await;
 
         // Bob is not registered
-        let bob_vk = ViewingKey::random();
+        let bob_vk = ViewingKey::random(&mut rand::rng());
         let bob_vpk = bob_vk.derive_viewing_pubkey();
 
-        let sk = SpendingKey::random();
+        let sk = SpendingKey::random(&mut rand::rng());
         let pk = sk.derive_owner_pubkey();
-        let note = Note::new(Address::ZERO, U256::from(1000u64), pk);
+        let note = Note::new(Address::ZERO, U256::from(1000u64), pk, &mut rand::rng());
         let commitment = note.commitment();
-        let encrypted = encrypt_note(&note, &bob_vpk);
+        let encrypted = encrypt_note(&note, &bob_vpk, &mut rand::rng());
 
         // Should fail because Bob is not registered
         let result = alice_channel

@@ -1,6 +1,9 @@
 pub mod bb_prover;
 pub mod direct_anon_transport;
 pub mod direct_submission;
-pub mod lean_imt_merkle;
 pub mod mock_proof;
-pub mod software_smartcard;
+
+pub use resilient_disbursement_rails_core::adapters::{
+    lean_imt_merkle,
+    software_smartcard,
+};

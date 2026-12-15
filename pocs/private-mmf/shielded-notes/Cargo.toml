@@ -7,7 +7,11 @@ edition = "2024"
 [lib]
 path = "src/lib.rs"
 
+[workspace]
+members = ["core"]
+
 [dependencies]
+shielded-notes-core = { path = "core" }
 ark-bn254 = "0.5"
 ark-ff = { version = "0.5", features = ["parallel"] }
 rotortree = { version = "0.17", default-features = false, features = ["std", "parallel"] }
@@ -41,6 +45,15 @@ alloy = { version = "1", features = [
 
 [dev-dependencies]
 trace-recorder = { path = "../../../crates/trace-recorder" }
+
+# The wasm build of the core: `cargo build -p shielded-notes-core --target
+# wasm32-unknown-unknown --profile wasm --features wasm`.
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
 
 [features]
 default = []

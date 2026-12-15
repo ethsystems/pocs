@@ -1,14 +1,29 @@
-use std::{collections::BTreeMap, io::Read, path::Path, process::Command};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    path::Path,
+    process::Command,
+};
 
 use barretenberg_rs::{
     BarretenbergApi,
     backends::ffi::FfiBackend,
-    generated_types::{CircuitInput, CircuitInputNoVK, ProofSystemSettings},
+    generated_types::{
+        CircuitInput,
+        CircuitInputNoVK,
+        ProofSystemSettings,
+    },
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use base64::{
+    Engine as _,
+    engine::general_purpose::STANDARD as BASE64,
+};
 use flate2::read::GzDecoder;
 use serde_json::json;
-use sha2::{Digest, Sha256};
+use sha2::{
+    Digest,
+    Sha256,
+};
 
 const CORE_INPUTS: [&str; 5] = [
     "commitment",

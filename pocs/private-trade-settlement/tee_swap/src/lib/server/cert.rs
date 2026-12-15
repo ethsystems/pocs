@@ -1,8 +1,5 @@
 use alloy::primitives::B256;
-use rcgen::{
-    CertificateParams, CustomExtension, DistinguishedName, DnType, KeyPair,
-    PKCS_ECDSA_P256_SHA256,
-};
+use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, KeyPair};
 use sha2::{Digest, Sha256};
 
 use crate::ports::tee::{AttestationReport, TeeRuntime};
@@ -24,18 +21,15 @@ pub struct RaTlsCertificate {
 
 /// Generate a self-signed RA-TLS certificate with an embedded mock attestation report.
 ///
-/// 1. Generates a P-256 TLS key pair
+/// 1. Takes the TLS key pair; `KeyPair::generate()` makes a fresh P-256 one
 /// 2. Computes `pubkey_hash = SHA-256(tls_public_key_der)`
 /// 3. Calls `TeeRuntime::generate_attestation(pubkey_hash)` to get the attestation report
 /// 4. Embeds the JSON-serialized report as a custom X.509 extension
 /// 5. Returns the self-signed certificate and key in DER format
 pub async fn generate_ra_tls_cert(
     tee: &impl TeeRuntime,
+    key_pair: KeyPair,
 ) -> Result<RaTlsCertificate, CertError> {
-    // 1. Generate P-256 TLS key pair
-    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
-        .map_err(|e| CertError::KeyGeneration(e.to_string()))?;
-
     // 2. Compute SHA-256 hash of the TLS public key (DER-encoded)
     let pubkey_der = key_pair.public_key_der();
     let pubkey_hash = Sha256::digest(pubkey_der);
@@ -78,9 +72,6 @@ pub async fn generate_ra_tls_cert(
 
 #[derive(Debug, thiserror::Error)]
 pub enum CertError {
-    #[error("key generation failed: {0}")]
-    KeyGeneration(String),
-
     #[error("attestation generation failed: {0}")]
     Attestation(String),
 
@@ -100,7 +91,7 @@ mod tests {
 
     async fn test_cert() -> RaTlsCertificate {
         let tee = MockTeeRuntime::new(Address::repeat_byte(0x42));
-        generate_ra_tls_cert(&tee).await.unwrap()
+        generate_ra_tls_cert(&tee, KeyPair::generate().unwrap()).await.unwrap()
     }
 
     #[tokio::test]

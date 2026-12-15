@@ -11,15 +11,8 @@ use std::{
         BTreeSet,
     },
     fmt,
-    fs::{
-        self,
-        File,
-    },
-    io::{
-        self,
-        BufWriter,
-        Write,
-    },
+    fs,
+    io,
     ops::Deref,
     path::{
         Path,
@@ -243,6 +236,8 @@ pub struct Header<'a> {
     /// reader who does not know the protocol.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terms: Vec<Term<'a>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<Chapter<'a>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -250,6 +245,20 @@ pub struct Header<'a> {
 pub struct Term<'a> {
     pub term: Str<'a>,
     pub means: Str<'a>,
+}
+
+/// Consecutive flow steps that a consumer presents as one stage of the story.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound(deserialize = "'de: 'a"))]
+pub struct Chapter<'a> {
+    pub id: Str<'a>,
+    pub title: Str<'a>,
+    /// What the chapter is about to show, before its first step.
+    pub preview: Str<'a>,
+    /// What it showed, after its last step.
+    pub recap: Str<'a>,
+    /// Flow step indices.
+    pub steps: Vec<usize>,
 }
 
 /// The ethsystems/map entries the scenario demonstrates.
@@ -478,6 +487,12 @@ pub struct Plain<'a> {
     pub title: Str<'a>,
     /// What happened and why, in a sentence or two.
     pub body: Str<'a>,
+    /// The step in a word or two, for a progress bar, e.g. "Pay".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<Str<'a>>,
+    /// What the actor does, as an imperative for a button, e.g. "Sign the petition".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Str<'a>>,
     /// Observer id, then what that observer sees, in words. A consumer falls back to
     /// a sentence built from the cells for an observer this omits.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -799,32 +814,42 @@ impl<'a> Recorder<'a> {
         check_notes(&self.trace, open)
     }
 
-    /// Checks, then streams to a sibling `.tmp` file and renames it into place, so a
+    /// Checks, then returns the trace as JSONL, for a consumer that takes it without a
+    /// file.
+    pub fn into_jsonl(
+        self,
+        open: impl FnMut(&NoteDomain<'_>, &Key<'_>, &Sealed<'_>) -> Option<Vec<u8>>,
+    ) -> Result<String, Error> {
+        self.check(open)?;
+        let lines = std::iter::once(LineRef::Header(&self.trace.header))
+            .chain(self.trace.steps.iter().map(LineRef::Step));
+        let mut jsonl = String::new();
+        for (i, line) in lines.enumerate() {
+            let text = serde_json::to_string(&line).map_err(|source| Error::Json {
+                line: i + 1,
+                source,
+            })?;
+            jsonl.push_str(&text);
+            jsonl.push('\n');
+        }
+        Ok(jsonl)
+    }
+
+    /// Checks, then writes to a sibling `.tmp` file and renames it into place, so a
     /// reader never sees a half-written trace.
     pub fn finish(
         self,
         path: &Path,
         open: impl FnMut(&NoteDomain<'_>, &Key<'_>, &Sealed<'_>) -> Option<Vec<u8>>,
     ) -> Result<(), Error> {
-        self.check(open)?;
+        let jsonl = self.into_jsonl(open)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(Error::io(parent))?;
         }
         let tmp = path.with_extension("jsonl.tmp");
-        write_jsonl(&self.trace, &tmp).map_err(Error::io(&tmp))?;
+        fs::write(&tmp, jsonl).map_err(Error::io(&tmp))?;
         fs::rename(&tmp, path).map_err(Error::io(path))
     }
-}
-
-fn write_jsonl(trace: &Trace<'_>, path: &Path) -> io::Result<()> {
-    let mut out = BufWriter::new(File::create(path)?);
-    let lines = std::iter::once(LineRef::Header(&trace.header))
-        .chain(trace.steps.iter().map(LineRef::Step));
-    for line in lines {
-        serde_json::to_writer(&mut out, &line)?;
-        out.write_all(b"\n")?;
-    }
-    out.flush()
 }
 
 /// Parses and validates a trace. Strings borrow from `jsonl` wherever they can.
@@ -988,6 +1013,7 @@ fn validate_header(h: &Header<'_>) -> Result<(), Error> {
     unique("note_domains", h.note_domains.iter().map(|d| &*d.id))?;
     unique("note_layouts", h.note_layouts.iter().map(|l| &*l.id))?;
     unique("terms", h.terms.iter().map(|t| &*t.term))?;
+    unique("chapters", h.chapters.iter().map(|c| &*c.id))?;
     for persona in &h.personas {
         unique(
             &format!("persona `{}` keys", persona.id),
@@ -1046,7 +1072,7 @@ fn validate_header(h: &Header<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Rule 14.
+/// Rules 14 and 15.
 fn validate_copy(trace: &Trace<'_>) -> Result<(), Error> {
     let steps = &trace.steps;
     if let Some(position) = steps
@@ -1074,8 +1100,15 @@ fn validate_copy(trace: &Trace<'_>) -> Result<(), Error> {
         .filter_map(|(i, s)| Some((i, s.plain.as_ref()?)))
     {
         let at = |detail: String| invalid(14, format!("step {position}: {detail}"));
-        if plain.title.trim().is_empty() || plain.body.trim().is_empty() {
-            return Err(at("`plain` has an empty title or body".into()));
+        if [&plain.title, &plain.body]
+            .into_iter()
+            .chain(&plain.label)
+            .chain(&plain.command)
+            .any(|text| text.trim().is_empty())
+        {
+            return Err(at(
+                "`plain` has an empty title, body, label or command".into()
+            ));
         }
         if let Some((observer, _)) = plain
             .sees
@@ -1086,6 +1119,22 @@ fn validate_copy(trace: &Trace<'_>) -> Result<(), Error> {
                 "`plain.sees.{observer}` is not a declared observer, or is empty"
             )));
         }
+    }
+    let chapters = &trace.header.chapters;
+    if let Some(chapter) = chapters.iter().find(|c| c.steps.is_empty()) {
+        return Err(invalid(15, format!("chapter `{}` is empty", chapter.id)));
+    }
+    let flow = (0..steps.len()).filter(|&i| steps[i].phase == Phase::Flow);
+    if !chapters.is_empty()
+        && !chapters
+            .iter()
+            .flat_map(|c| c.steps.iter().copied())
+            .eq(flow)
+    {
+        return Err(invalid(
+            15,
+            "the chapters' steps are not the flow steps in order",
+        ));
     }
     Ok(())
 }

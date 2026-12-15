@@ -7,6 +7,8 @@ mod trace;
 
 use petition::Stage;
 use trace::{
+    ChapterCopy,
+    OPEN_AND_SIGN,
     Scenario,
     WALLET_SIMULATES,
 };
@@ -26,6 +28,15 @@ async fn batch_replay_refused() {
             "proof",
             "blob",
             "petition contract",
+        ],
+        chapters: &[
+            OPEN_AND_SIGN,
+            ChapterCopy {
+                id: "post",
+                title: "Post twice",
+                preview: "The relayer posts the six signatures, then tries to post the same batch a second time.",
+                recap: "The petition contract refused the copy, so each signature counts once. Anyone can count three signatures in each class from the first batch, and no one can tell which person made which.",
+            },
         ],
     };
     let mut stage = Stage::open(scenario, [3, 3]).await;

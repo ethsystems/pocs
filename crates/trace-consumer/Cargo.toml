@@ -1,0 +1,25 @@
+[package]
+name = "trace-consumer"
+version = "0.1.0"
+authors = ["rymnc <43716372+rymnc@users.noreply.github.com>"]
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+k256 = { version = "0.14", default-features = false }
+sealring = { git = "https://github.com/ethsystems/works", rev = "36494d1288546857855f9c6c6db2090f0426e6c9", default-features = false, features = ["k256", "x25519"] }
+trace-recorder = { path = "../trace-recorder" }
+wasm-bindgen = "0.2"
+x25519-dalek = { version = "3.0", default-features = false, features = ["static_secrets"] }
+
+# The same profile as the live kits' cores, so a build that shares their target dir shares their
+# dependencies.
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

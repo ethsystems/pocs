@@ -9,21 +9,39 @@
 //! cargo run --example bench_proving --release -- --no-capture
 //! ```
 
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    time::{
+        Duration,
+        Instant,
+    },
+};
 
-use alloy::primitives::{Address, B256, U256};
+use alloy::primitives::{
+    Address,
+    B256,
+    U256,
+};
 
 use private_payment_shielded_pool::{
     adapters::{
         bb_prover::BBProver,
-        merkle_tree::{AttestationTree, CommitmentTree, b256_to_bytes, bytes_to_b256},
+        merkle_tree::{
+            AttestationTree,
+            CommitmentTree,
+            b256_to_bytes,
+            bytes_to_b256,
+        },
     },
     crypto::poseidon::poseidon4,
     domain::{
         keys::SpendingKey,
         note::Note,
-        witness::{DepositWitness, TransferWitness, WithdrawWitness},
+        witness::{
+            DepositWitness,
+            TransferWitness,
+            WithdrawWitness,
+        },
     },
     ports::prover::Prover,
 };
@@ -58,14 +76,15 @@ async fn main() {
     let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let circuits_dir = project_root.join("circuits");
     let prover = BBProver::new(circuits_dir);
+    let mut rng = rand::rng();
 
     let token = Address::ZERO;
     let amount = U256::from(1000u64);
 
     // --- Setup keys ---
-    let alice_sk = SpendingKey::random();
+    let alice_sk = SpendingKey::random(&mut rng);
     let alice_pk = alice_sk.derive_owner_pubkey();
-    let bob_sk = SpendingKey::random();
+    let bob_sk = SpendingKey::random(&mut rng);
     let bob_pk = bob_sk.derive_owner_pubkey();
 
     // --- Setup attestation tree ---
@@ -91,11 +110,11 @@ async fn main() {
     // --- Setup commitment tree with 2 notes ---
     let mut commitment_tree = CommitmentTree::new();
 
-    let alice_note = Note::new(token, amount, alice_pk);
+    let alice_note = Note::new(token, amount, alice_pk, &mut rng);
     commitment_tree.insert(&b256_to_bytes(&alice_note.commitment().0));
 
     // Zero note for padding. Fresh random salt (Note::zero) so the ballast nullifier is unique.
-    let zero_note = Note::zero(token, alice_pk);
+    let zero_note = Note::zero(token, alice_pk, &mut rng);
     commitment_tree.insert(&b256_to_bytes(&zero_note.commitment().0));
 
     let commitment_root =
@@ -107,7 +126,7 @@ async fn main() {
     println!("Running deposit benchmarks...");
     let mut deposit_times = Vec::with_capacity(ITERATIONS);
     for i in 0..ITERATIONS {
-        let note = Note::new(token, amount, alice_pk);
+        let note = Note::new(token, amount, alice_pk, &mut rng);
         let witness = DepositWitness::new(
             &note,
             alice_sk.clone(),
@@ -136,8 +155,8 @@ async fn main() {
     println!("Running transfer benchmarks...");
     let mut transfer_times = Vec::with_capacity(ITERATIONS);
     for i in 0..ITERATIONS {
-        let output_to_bob = Note::new(token, U256::from(700u64), bob_pk);
-        let output_change = Note::new(token, U256::from(300u64), alice_pk);
+        let output_to_bob = Note::new(token, U256::from(700u64), bob_pk, &mut rng);
+        let output_change = Note::new(token, U256::from(300u64), alice_pk, &mut rng);
 
         let alice_proof = commitment_tree
             .generate_commitment_proof(0)

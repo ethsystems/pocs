@@ -7,8 +7,6 @@
 
 #![allow(dead_code)]
 
-pub mod trace;
-
 use std::{
     io::Read,
     path::PathBuf,
@@ -33,7 +31,11 @@ use alloy::{
         CallBuilder,
         CallDecoder,
     },
-    network::EthereumWallet,
+    eips::BlockNumberOrTag,
+    network::{
+        EthereumWallet,
+        TransactionBuilder,
+    },
     primitives::{
         Address as AlloyAddress,
         U256,
@@ -43,7 +45,10 @@ use alloy::{
         Provider,
         ProviderBuilder,
     },
-    rpc::types::TransactionReceipt,
+    rpc::types::{
+        TransactionReceipt,
+        TransactionRequest,
+    },
     signers::local::PrivateKeySigner,
 };
 use ark_bn254::Fr;
@@ -58,32 +63,46 @@ use shielded_notes::{
         self,
         Deployment,
         IFundToken,
-        PoolEnv,
         to_address,
     },
     client::{
         self,
         Client,
     },
-    domain::{
-        custody::CustodySigner,
-        keys::{
-            OwnerKeys,
-            ViewingPubkey,
-        },
-        witness::{
-            DepositWitness,
-            WithdrawWitness,
-        },
+    domain::witness::{
+        DepositWitness,
+        WithdrawWitness,
     },
-    error::ClientError,
+    error::{
+        ClientError,
+        ProverError,
+    },
     ports::prover::Prover,
     types::Address,
-    wallet::{
-        BuiltTransfer,
-        Wallet,
+    wallet::BuiltTransfer,
+};
+use shielded_notes_core::{
+    fund::{
+        Deployed,
+        Fund,
+        Receipt,
+    },
+    run::{
+        Call,
+        Next,
+        Run,
+    },
+    scenario::{
+        Move,
+        Scenario,
+    },
+    trace::{
+        Proving,
+        open,
+        words,
     },
 };
+use trace_recorder::Recorder;
 
 /// Anvil's default prefunded accounts: 0 is the deployer, the token issuer and
 /// the transfer agent's address; 1 is the relayer; 2 and 3 are public holders.
@@ -147,7 +166,7 @@ pub fn project_root() -> PathBuf {
 /// Noon UTC on 2026-01-01, where each chain starts. A run takes minutes, so
 /// its chain never crosses an epoch boundary on its own, whatever the wall
 /// clock says; `advance_epochs` moves it by whole epochs.
-const START_TIMESTAMP: u64 = 1_767_268_800;
+use shielded_notes_core::fund::START_TIMESTAMP;
 
 /// The hardfork each chain runs: mainnet's since Fusaka. Gas depends on it,
 /// since Osaka reprices MODEXP, which the verifiers call, and anvil's default
@@ -192,6 +211,14 @@ impl Harness {
             );
         }
         let endpoint = anvil.endpoint();
+        // Every block one second after the one before, so a run builds the same
+        // chain each time.
+        let interval = Command::new("cast")
+            .args(["rpc", "anvil_setBlockTimestampInterval", "1", "--rpc-url"])
+            .arg(&endpoint)
+            .output()
+            .expect("cast on PATH");
+        assert!(interval.status.success(), "anvil_setBlockTimestampInterval");
         let deployment = deploy(&endpoint, accounts[AGENT], agent, pool_admin_exempt);
         Self {
             _anvil: anvil,
@@ -238,6 +265,16 @@ impl Harness {
             .expect("evm_mine");
     }
 
+    /// Mines one empty block at `timestamp`.
+    pub async fn mine_at(&self, timestamp: u64) {
+        let _: serde_json::Value = self
+            .provider(AGENT)
+            .raw_request("evm_setNextBlockTimestamp".into(), (timestamp,))
+            .await
+            .expect("evm_setNextBlockTimestamp");
+        self.mine().await;
+    }
+
     /// Moves the chain's clock `epochs` days ahead and mines a block there.
     pub async fn advance_epochs(&self, epochs: u64) {
         self.advance_seconds(epochs * shielded_notes::EPOCH_SECONDS)
@@ -246,12 +283,16 @@ impl Harness {
 
     /// Moves the chain's clock `seconds` ahead and mines a block there.
     pub async fn advance_seconds(&self, seconds: u64) {
-        let _: serde_json::Value = self
+        // With fixed block times, anvil ignores `evm_increaseTime`.
+        let now = self
             .provider(AGENT)
-            .raw_request("evm_increaseTime".into(), (seconds,))
+            .get_block_by_number(BlockNumberOrTag::Latest)
             .await
-            .expect("evm_increaseTime");
-        self.mine().await;
+            .expect("eth_getBlockByNumber")
+            .expect("a latest block")
+            .header
+            .timestamp;
+        self.mine_at(now + seconds).await;
     }
 }
 
@@ -415,73 +456,7 @@ pub async fn submit_deposit(
 
 // ========== Flows shared by the scenarios ==========
 
-/// An investor: its pseudonymous ID and jurisdiction, its custody signer,
-/// which alone holds `sk`, and its wallet.
-pub struct Investor {
-    pub id: String,
-    pub jurisdiction: String,
-    pub signer: CustodySigner,
-    pub wallet: Wallet,
-}
-
-impl Investor {
-    pub fn new(id: &str) -> Self {
-        let (signer, keys) = OwnerKeys::random().split();
-        Self {
-            id: id.to_string(),
-            jurisdiction: "J1".to_string(),
-            signer: CustodySigner::owner(signer),
-            wallet: Wallet::new(keys),
-        }
-    }
-
-    /// Verification and a signed registration (SPEC, Onboarding, steps 1
-    /// and 2): the investor sends `pk`, `nk` and `vpk`, its custody signer
-    /// having signed them with `nk`'s hash in place of `nk`; `sk` and `vk`
-    /// stay with it.
-    pub fn register_with(&self, agent: &mut TransferAgent, env: &PoolEnv) -> Fr {
-        // All off-chain; `onboard_and_attest` attests the owner value afterwards.
-        // The agent's KYC (step 1). The harness only records the investor's
-        // jurisdiction under its pseudonymous ID: the agent refuses a
-        // registration from an ID not recorded, and the per-jurisdiction caps
-        // count investors by it.
-        agent
-            .verify_investor(&self.id, &self.jurisdiction)
-            .expect("a valid investor ID");
-        // The wallet, which holds `pk`, `nk` and `vk` but not `sk`, builds the
-        // registration: chain ID, pool, the investor ID the agent assigned,
-        // `pk`, `nk`'s hash and `vpk`.
-        let registration = self.wallet.registration(env, &self.id);
-        // The custody signer rebuilds the registration's digest from its fields
-        // and signs it, refusing one for any `pk` but its own. The signature shows
-        // the investor controls `sk`, and binds the `nk` and `vpk` it registers,
-        // for this investor ID, chain and pool only. The signer never sees `nk`.
-        let signature = self
-            .signer
-            .sign_registration(&registration)
-            .expect("a registration of its own key");
-        // The wallet sends `nk` to the agent alongside. The agent checks the
-        // registration and that `nk` hashes to what was signed, then computes
-        // the owner value itself and records it against the investor ID (step 2).
-        agent
-            .onboard(
-                &self.id,
-                env,
-                &registration,
-                &signature,
-                &self.wallet.keys.nk,
-            )
-            .expect("a registration signed for this pool")
-    }
-
-    pub fn owner(&self) -> Fr {
-        self.wallet.owner()
-    }
-
-    pub fn vpk(&self) -> ViewingPubkey {
-        self.wallet.vpk()
-    }
-}
+pub use shielded_notes_core::fund::Investor;
 
 /// The agent's registered public holders that hold shares now.
 pub async fn holding_publicly(h: &Harness, agent: &TransferAgent) -> Vec<Address> {
@@ -530,7 +505,7 @@ pub async fn attest_due(h: &Harness, agent: &mut TransferAgent) -> Vec<Fr> {
     let view = client.view().await.expect("read the chain");
     let public = holding_publicly(h, agent).await;
     let round = agent
-        .attestation_batch(&view, &env, &public, 0)
+        .attestation_batch(&view, &env, &public, 0, &mut rand::rng())
         .expect("build the attestation batch");
     chain::add_attestations(&h.provider(AGENT), &h.deployment, &round.batch)
         .await
@@ -552,7 +527,13 @@ pub async fn seed(h: &Harness, agent: &mut TransferAgent) {
     let env = client.env().await.expect("read the pool");
     agent.read_feed(&view).expect("read the feed");
     let (w, payload) = agent
-        .seed_deposit(&view, &env, SHARE, to_address(h.account(AGENT)))
+        .seed_deposit(
+            &view,
+            &env,
+            SHARE,
+            to_address(h.account(AGENT)),
+            &mut rand::rng(),
+        )
         .expect("build the seed's deposit");
     submit_deposit(&client, &w, &payload)
         .await
@@ -562,7 +543,7 @@ pub async fn seed(h: &Harness, agent: &mut TransferAgent) {
     let env = relayer.env().await.expect("read the pool");
     agent.read_feed(&view).expect("read the feed");
     let built = agent
-        .freeze_seed(&view, &env)
+        .freeze_seed(&view, &env, &mut rand::rng())
         .expect("build the seed's freeze");
     relay_transfer(&relayer, &built)
         .await
@@ -607,6 +588,7 @@ pub async fn aggregate_deposit(h: &Harness, agent: &mut TransferAgent, units: u6
             &env,
             units,
             to_address(agent_address),
+            &mut rand::rng(),
         )
         .expect("build deposit");
     submit_deposit(&client, &w, &payload)
@@ -674,7 +656,7 @@ pub async fn hand_out_held(
             }
         };
         let built = agent
-            .hand_out_transfer(&view, &env, source, step.outputs)
+            .hand_out_transfer(&view, &env, source, step.outputs, &mut rand::rng())
             .expect("build hand-out");
         relay_transfer(&relayer, &built)
             .await
@@ -734,4 +716,246 @@ pub async fn assert_pool(h: &Harness, balance: u128, units: u128) {
         .expect("read the pool's totals");
     assert_eq!(pool.balance, U256::from(balance), "the pool's shares, B");
     assert_eq!(pool.units, units, "the pool's units, U");
+}
+
+// ========== Stories, recorded as demo traces ==========
+
+/// When set, `Stage::play` writes the deployment and the chain the seed left
+/// under this directory, for the wasm runner
+/// (`scripts/export.sh`).
+const EXPORTS: &str = "SHIELDED_NOTES_EXPORTS";
+
+/// A deployed stack and the run every call is recorded into. The agent's
+/// account sends the agent's and the issuer's calls, the relayer's every
+/// transfer.
+pub struct Stage {
+    pub h: Harness,
+    pub run: Run,
+}
+
+impl Stage {
+    /// Deploys, plays the seed, exports the state it left when
+    /// `SHIELDED_NOTES_EXPORTS` is set, then plays every move.
+    pub async fn play(scenario: &'static Scenario) -> Self {
+        Self::play_moves(scenario, scenario.moves()).await
+    }
+
+    /// `play` with `moves` in place of the scenario's own.
+    pub async fn play_moves(scenario: &'static Scenario, moves: Vec<Move>) -> Self {
+        let h = Harness::start(&Fund::agent());
+        let deployed = Deployed {
+            contracts: h.deployment,
+            agent: h.account(AGENT),
+            relayer: h.account(RELAYER),
+            mock_proofs: use_mock_proofs(),
+        };
+        let mut stage = Self {
+            run: Run::new(scenario, deployed),
+            h,
+        };
+        stage.step(&Move::Seed).await;
+        stage.export(deployed).await;
+        for step in moves {
+            stage.step(&step).await;
+        }
+        stage
+    }
+
+    /// Plays one move to its step.
+    pub async fn step(&mut self, step: &Move) {
+        let mut next = self.run.prepare(step).expect("the move prepares");
+        loop {
+            let call = match next {
+                Next::Step => break,
+                Next::Time(timestamp) => {
+                    self.h.mine_at(timestamp).await;
+                    break;
+                }
+                Next::Send(call) => call,
+                Next::Prove(request) => {
+                    let start = Instant::now();
+                    let proof =
+                        tokio::task::spawn_blocking(move || prover().prove(&request))
+                            .await
+                            .expect("the prover does not panic");
+                    match proof {
+                        Ok(proof) => {
+                            let proving = Proving {
+                                seconds: start.elapsed().as_secs_f64(),
+                                threads: std::thread::available_parallelism()
+                                    .map_or(1, usize::from),
+                                machine: format!(
+                                    "{} {}",
+                                    std::env::consts::OS,
+                                    std::env::consts::ARCH
+                                ),
+                            };
+                            self.run
+                                .call(&proof.proof, Some(proving))
+                                .expect("a proof the move asked for")
+                        }
+                        Err(ProverError::Unsatisfied { assertion, .. }) => {
+                            next = self
+                                .run
+                                .refused(assertion.as_bytes())
+                                .expect("a refusal the move expects");
+                            continue;
+                        }
+                        Err(e) => panic!("prove: {e}"),
+                    }
+                }
+            };
+            let receipt = self.send(&call).await;
+            next = self
+                .run
+                .landed(receipt)
+                .expect("the move takes the receipt");
+        }
+        self.assert_clock().await;
+    }
+
+    /// Sends `call` from the agent's or the relayer's account.
+    async fn send(&self, call: &Call) -> Receipt {
+        let sender = if call.from == self.h.account(AGENT) {
+            AGENT
+        } else {
+            RELAYER
+        };
+        let provider = self.h.provider(sender);
+        let request = TransactionRequest::default()
+            .with_from(call.from)
+            .with_to(call.to)
+            .with_input(call.data.clone());
+        let receipt = provider
+            .send_transaction(request)
+            .await
+            .expect("the call sends")
+            .get_receipt()
+            .await
+            .expect("a receipt");
+        assert!(receipt.status(), "{} reverted", receipt.transaction_hash);
+        Receipt {
+            tx_hash: receipt.transaction_hash,
+            block_number: receipt.block_number.expect("a mined receipt"),
+            gas_used: receipt.gas_used,
+            from: receipt.from,
+            to: receipt.to.expect("a call, not a deployment"),
+            input: call.data.clone(),
+            logs: receipt
+                .inner
+                .logs()
+                .iter()
+                .map(|log| log.inner.clone())
+                .collect(),
+        }
+    }
+
+    /// The run counts blocks and their times without asking the node: they
+    /// must agree.
+    async fn assert_clock(&self) {
+        let block = self
+            .h
+            .provider(AGENT)
+            .get_block_by_number(BlockNumberOrTag::Latest)
+            .await
+            .expect("eth_getBlockByNumber")
+            .expect("a latest block");
+        let chain = &self.run.fund().chain;
+        assert_eq!(
+            (block.header.number, block.header.timestamp),
+            (chain.block(), chain.timestamp()),
+            "the run's clock matches the chain's"
+        );
+    }
+
+    /// Writes `state/<scenario>.json`, the chain as the seed left it, which the
+    /// wasm runner loads before it plays the moves; `deployment.json`, which
+    /// `Run::resume` takes; and each called contract's ABI and code.
+    async fn export(&self, deployed: Deployed) {
+        let Some(dir) = std::env::var_os(EXPORTS).map(PathBuf::from) else {
+            return;
+        };
+        let provider = self.h.provider(AGENT);
+        let contracts = dir.join("contracts");
+        std::fs::create_dir_all(&contracts).expect("create the contracts directory");
+        let d = self.h.deployment;
+        for (name, address) in [
+            ("ShieldedPool", d.pool),
+            ("AttestationRegistry", d.registry),
+            ("MockFundToken", d.token),
+        ] {
+            let artifact =
+                project_root().join(format!("contracts/out/{name}.sol/{name}.json"));
+            let artifact: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(artifact).expect("a forge artifact"),
+            )
+            .expect("JSON");
+            let code = provider.get_code_at(address).await.expect("eth_getCode");
+            let json =
+                serde_json::json!({ "abi": artifact["abi"], "deployedBytecode": code });
+            std::fs::write(contracts.join(format!("{name}.json")), json.to_string())
+                .expect("write the contract");
+        }
+        let dump: String = provider
+            .raw_request("anvil_dumpState".into(), ())
+            .await
+            .expect("anvil_dumpState");
+        let gzip = hex::decode(dump.trim_start_matches("0x")).expect("hex");
+        let mut state: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_reader(flate2::read::GzDecoder::new(&gzip[..]))
+                .expect("gzipped JSON");
+        // The wasm runner loads the accounts; the block and transaction history is
+        // most of the dump.
+        state.retain(|key, _| {
+            matches!(key.as_str(), "block" | "accounts" | "best_block_number")
+        });
+        let states = dir.join("state");
+        std::fs::create_dir_all(&states).expect("create the state directory");
+        std::fs::write(
+            states.join(format!("{}.json", self.run.scenario().name)),
+            serde_json::to_string(&state).expect("serialize"),
+        )
+        .expect("write the state");
+        std::fs::write(
+            dir.join("deployment.json"),
+            serde_json::to_string_pretty(&deployed).expect("serialize"),
+        )
+        .expect("write the deployment");
+    }
+
+    /// Checks the trace as a consumer would. Under `--features trace` it then
+    /// writes it; otherwise it fails if the words differ from the committed
+    /// trace, which is then stale.
+    pub fn finish(self) {
+        let path = project_root()
+            .join("traces")
+            .join(format!("{}.jsonl", self.run.scenario().name));
+        let recorder = self.run.into_recorder();
+        if cfg!(feature = "trace") {
+            assert!(
+                !use_mock_proofs(),
+                "traces/ takes real proofs only; unset SN_USE_MOCK_PROOFS to record"
+            );
+            recorder
+                .finish(&path, open)
+                .expect("the trace checks and writes");
+        } else {
+            recorder.check(open).expect("the trace checks");
+            assert_same_words(&recorder, &path);
+        }
+    }
+}
+
+/// Fails when the run no longer says what the committed trace says.
+pub fn assert_same_words(recorder: &Recorder<'_>, path: &std::path::Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let committed = trace_recorder::parse(&text).expect("the committed trace parses");
+    assert_eq!(
+        words(recorder.header(), recorder.steps()),
+        words(&committed.header, &committed.steps),
+        "{} is stale: re-record it with --features trace",
+        path.display()
+    );
 }

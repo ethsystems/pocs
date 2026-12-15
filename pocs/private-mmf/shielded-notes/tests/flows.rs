@@ -48,7 +48,7 @@ async fn subscription_transfer_yield_and_redemption() {
     // The agent generates all its keys here (`TransferAgent::new`): its own
     // owner keys, split into a wallet and a signer as for any holder; the claim
     // key; the register key; and the salt key for the register hash.
-    let mut agent = TransferAgent::new();
+    let mut agent = TransferAgent::new(&mut rand::rng());
     // Spawns anvil and deploys the token, the registry, the verifiers and the
     // pool. The pool is built with the hash of the agent's claim key and the
     // public half of its register key, so every proof binds to both.
@@ -67,9 +67,9 @@ async fn subscription_transfer_yield_and_redemption() {
     assert_pool(&h, share, share).await;
     // Each investor's keys, split at creation: `sk` to the custody signer,
     // `pk`, `nk` and `vk` to the wallet (`OwnerKeys::split`).
-    let alice = Investor::new("INV-ALICE");
-    let bob = Investor::new("INV-BOB");
-    let carol = Investor::new("INV-CAROL");
+    let alice = Investor::new("INV-ALICE", &mut rand::rng());
+    let bob = Investor::new("INV-BOB", &mut rand::rng());
+    let carol = Investor::new("INV-CAROL", &mut rand::rng());
     // SPEC, Onboarding. Each investor sends a signed registration; the agent
     // checks it, computes the owner value, checks the caps, and attests the
     // three owner values in one `addAttestations` batch, padded to the
@@ -157,6 +157,7 @@ async fn subscription_transfer_yield_and_redemption() {
             bob.owner(),
             bob.vpk(),
             40 * SHARE,
+            &mut rand::rng(),
         )
         .unwrap();
     // Alice's side proves (`client::prove_transfer`) and hands the relayer only
@@ -210,6 +211,7 @@ async fn subscription_transfer_yield_and_redemption() {
             agent.owner(),
             agent.wallet.vpk(),
             80 * SHARE,
+            &mut rand::rng(),
         )
         .unwrap();
     relay_transfer(&relayer, &built)
@@ -303,7 +305,7 @@ async fn subscription_transfer_yield_and_redemption() {
 /// checkpoint.
 #[tokio::test]
 async fn busy_four_days_with_several_flows() {
-    let mut agent = TransferAgent::new();
+    let mut agent = TransferAgent::new(&mut rand::rng());
     let h = Harness::start(&agent);
     seed(&h, &mut agent).await;
     // At most two investors: Bob counts once, however many owner values and
@@ -319,9 +321,9 @@ async fn busy_four_days_with_several_flows() {
     let (mut b, mut u) = (share, share);
     let m = |b: u128, u: u128| b * s / u;
 
-    let mut alice = Investor::new("INV-ALICE");
-    let mut bob_a = Investor::new("INV-BOB");
-    let mut bob_b = Investor::new("INV-BOB");
+    let mut alice = Investor::new("INV-ALICE", &mut rand::rng());
+    let mut bob_a = Investor::new("INV-BOB", &mut rand::rng());
+    let mut bob_b = Investor::new("INV-BOB", &mut rand::rng());
 
     // Day 1. Alice and Bob's first owner value are attested in one batch, and
     // subscribe 100 and 200 shares.
@@ -371,6 +373,7 @@ async fn busy_four_days_with_several_flows() {
             bob_b.owner(),
             bob_b.vpk(),
             to_bob,
+            &mut rand::rng(),
         )
         .unwrap();
     relay_transfer(&relayer, &built)
@@ -397,6 +400,7 @@ async fn busy_four_days_with_several_flows() {
             &env,
             40 * SHARE,
             to_address(alice_public),
+            &mut rand::rng(),
         )
         .unwrap();
     submit_deposit(&alice_client, &w, &payload)
@@ -432,7 +436,7 @@ async fn busy_four_days_with_several_flows() {
     bob_b.wallet.scan(&view);
     let target = bob_b.wallet.spendable(env.epoch)[0].commitment;
     let built = agent
-        .claim(&view, &env, target, ClaimAction::Freeze)
+        .claim(&view, &env, target, ClaimAction::Freeze, &mut rand::rng())
         .unwrap();
     relay_transfer(&relayer, &built).await.expect("freeze");
 
@@ -449,6 +453,7 @@ async fn busy_four_days_with_several_flows() {
             agent.owner(),
             agent.wallet.vpk(),
             50 * SHARE,
+            &mut rand::rng(),
         )
         .unwrap();
     relay_transfer(&relayer, &built).await.expect("bob redeems");
@@ -549,7 +554,7 @@ async fn busy_four_days_with_several_flows() {
         .unwrap()
         .commitment;
     let built = agent
-        .claim(&view, &env, frozen, ClaimAction::Release)
+        .claim(&view, &env, frozen, ClaimAction::Release, &mut rand::rng())
         .unwrap();
     relay_transfer(&relayer, &built).await.expect("release");
     let view = relayer.view().await.expect("read the chain");
@@ -566,7 +571,7 @@ async fn busy_four_days_with_several_flows() {
 
     // The cap: Bob counts once across two owner values and a public address,
     // so with Alice the fund is full, and a third investor is refused.
-    let carol = Investor::new("INV-CAROL");
+    let carol = Investor::new("INV-CAROL", &mut rand::rng());
     let view = relayer.view().await.expect("read the chain");
     let owner = carol.register_with(&mut agent, &env);
     let public = holding_publicly(&h, &agent).await;
@@ -623,11 +628,11 @@ async fn close_the_day(
 async fn claims_freeze_release_and_seize() {
     // Alice holds one 100-share note, the target of every claim below. Bob is
     // attested only so that Alice has someone to try to pay.
-    let mut agent = TransferAgent::new();
+    let mut agent = TransferAgent::new(&mut rand::rng());
     let h = Harness::start(&agent);
     seed(&h, &mut agent).await;
-    let mut alice = Investor::new("INV-ALICE");
-    let bob = Investor::new("INV-BOB");
+    let mut alice = Investor::new("INV-ALICE", &mut rand::rng());
+    let bob = Investor::new("INV-BOB", &mut rand::rng());
     onboard_and_attest(&h, &mut agent, &[&alice, &bob]).await;
     aggregate_deposit(&h, &mut agent, 100 * SHARE).await;
     hand_out(&h, &mut agent, &[(&alice, 100 * SHARE)]).await;
@@ -643,7 +648,7 @@ async fn claims_freeze_release_and_seize() {
     // which shares its nullifier, is still her redemption.
     agent.read_feed(&view).expect("read the feed");
     let late = agent
-        .claim(&view, &env, target, ClaimAction::Freeze)
+        .claim(&view, &env, target, ClaimAction::Freeze, &mut rand::rng())
         .unwrap();
     let built = alice
         .wallet
@@ -654,6 +659,7 @@ async fn claims_freeze_release_and_seize() {
             agent.owner(),
             agent.wallet.vpk(),
             10 * SHARE,
+            &mut rand::rng(),
         )
         .unwrap();
     relay_transfer(&relayer, &built)
@@ -682,7 +688,7 @@ async fn claims_freeze_release_and_seize() {
     // Freeze: the note is re-created for Alice with a freeze lock.
     agent.read_feed(&view).expect("read the feed");
     let built = agent
-        .claim(&view, &env, target, ClaimAction::Freeze)
+        .claim(&view, &env, target, ClaimAction::Freeze, &mut rand::rng())
         .unwrap();
     relay_transfer(&relayer, &built).await.expect("freeze");
     let view = relayer.view().await.expect("read the chain");
@@ -701,9 +707,15 @@ async fn claims_freeze_release_and_seize() {
         "a frozen note is not spendable"
     );
     assert!(matches!(
-        alice
-            .wallet
-            .pay(&alice.signer, &view, &env, bob.owner(), bob.vpk(), SHARE),
+        alice.wallet.pay(
+            &alice.signer,
+            &view,
+            &env,
+            bob.owner(),
+            bob.vpk(),
+            SHARE,
+            &mut rand::rng()
+        ),
         Err(ActorError::InsufficientUnits { .. })
     ));
 
@@ -734,6 +746,7 @@ async fn claims_freeze_release_and_seize() {
                     vpk: alice.vpk(),
                 },
             ],
+            &mut rand::rng(),
         );
         let built = attempt.unwrap();
         let err = relay_transfer(&relayer, &built)
@@ -759,7 +772,7 @@ async fn claims_freeze_release_and_seize() {
         .unwrap()
         .commitment;
     let built = agent
-        .claim(&view, &env, frozen, ClaimAction::Release)
+        .claim(&view, &env, frozen, ClaimAction::Release, &mut rand::rng())
         .unwrap();
     relay_transfer(&relayer, &built).await.expect("release");
     let view = relayer.view().await.expect("read the chain");
@@ -787,6 +800,7 @@ async fn claims_freeze_release_and_seize() {
                 to: agent.owner(),
                 to_vpk: agent.wallet.vpk(),
             },
+            &mut rand::rng(),
         )
         .unwrap();
     relay_transfer(&relayer, &built).await.expect("seize");
@@ -828,10 +842,10 @@ async fn claims_freeze_release_and_seize() {
 /// proved later, against roots that moved in between (SPEC, Transaction Plan).
 #[tokio::test]
 async fn crossing_in_and_out() {
-    let mut agent = TransferAgent::new();
+    let mut agent = TransferAgent::new(&mut rand::rng());
     let h = Harness::start(&agent);
     seed(&h, &mut agent).await;
-    let mut holder = Investor::new("INV-PUBLIC");
+    let mut holder = Investor::new("INV-PUBLIC", &mut rand::rng());
     onboard_and_attest(&h, &mut agent, &[&holder]).await;
 
     // The holder holds 50 shares publicly: the issuer allowlists its address and
@@ -855,6 +869,7 @@ async fn crossing_in_and_out() {
             &env,
             50 * SHARE,
             to_address(holder_address),
+            &mut rand::rng(),
         )
         .unwrap();
     submit_deposit(&client, &w, &payload)
@@ -876,7 +891,7 @@ async fn crossing_in_and_out() {
 
     // Meanwhile the agent attests a new investor and issues, which moves both roots.
     let signed_view = view;
-    let late = Investor::new("INV-LATE");
+    let late = Investor::new("INV-LATE", &mut rand::rng());
     onboard_and_attest(&h, &mut agent, &[&late]).await;
     aggregate_deposit(&h, &mut agent, 10 * SHARE).await;
 
@@ -926,11 +941,11 @@ fn output(owner: &Investor, units: u64) -> Output {
 /// under each key with that key.
 #[tokio::test]
 async fn register_key_rotation() {
-    let mut agent = TransferAgent::new();
+    let mut agent = TransferAgent::new(&mut rand::rng());
     let h = Harness::start(&agent);
     seed(&h, &mut agent).await;
-    let mut alice = Investor::new("INV-ALICE");
-    let bob = Investor::new("INV-BOB");
+    let mut alice = Investor::new("INV-ALICE", &mut rand::rng());
+    let bob = Investor::new("INV-BOB", &mut rand::rng());
     onboard_and_attest(&h, &mut agent, &[&alice, &bob]).await;
     aggregate_deposit(&h, &mut agent, 100 * SHARE).await;
     hand_out(&h, &mut agent, &[(&alice, 100 * SHARE)]).await;
@@ -948,18 +963,22 @@ async fn register_key_rotation() {
             &env,
             vec![note],
             [output(&bob, 40 * SHARE), output(&alice, 60 * SHARE)],
+            &mut rand::rng(),
         )
         .expect("prepare the transfer");
     let signature = alice
         .signer
         .sign_plan(&pending.plan, &pending.outputs)
         .unwrap();
-    let before = pending.clone().finish(signature, &view, &env).unwrap();
+    let before = pending
+        .clone()
+        .finish(signature, &view, &env, &mut rand::rng())
+        .unwrap();
 
     // The rotation: the agent makes a fresh key, the pool takes its public half
     // (`setRegisterKey`, the next version), and only then does the agent keep
     // it, next to the old one, which it still needs for the notes before.
-    let rotation = agent.new_register_key();
+    let rotation = agent.new_register_key(&mut rand::rng());
     let tpk = rotation.public_key;
     chain::set_register_key(&h.provider(AGENT), &h.deployment, &tpk, rotation.version)
         .await
@@ -981,7 +1000,9 @@ async fn register_key_rotation() {
     assert_eq!(env.register_key, tpk);
     // The same plan and signature, finished under the new key: the plan covers
     // the outputs, not the feed, so the custody signer is not asked again.
-    let built = pending.finish(signature, &view, &env).unwrap();
+    let built = pending
+        .finish(signature, &view, &env, &mut rand::rng())
+        .unwrap();
     relay_transfer(&relayer, &built)
         .await
         .expect("the same signature, proved under the new key");
@@ -1007,10 +1028,10 @@ async fn outflows_and_the_halt() {
     // `start_with(.., false)`: the pool is not exempt from the issuer's
     // administrative powers, so the issuer can force-transfer shares out of it.
     // Alice holds one 100-share note.
-    let mut agent = TransferAgent::new();
+    let mut agent = TransferAgent::new(&mut rand::rng());
     let h = Harness::start_with(&agent, false);
     seed(&h, &mut agent).await;
-    let mut alice = Investor::new("INV-ALICE");
+    let mut alice = Investor::new("INV-ALICE", &mut rand::rng());
     onboard_and_attest(&h, &mut agent, &[&alice]).await;
     aggregate_deposit(&h, &mut agent, 100 * SHARE).await;
     hand_out(&h, &mut agent, &[(&alice, 100 * SHARE)]).await;
@@ -1135,11 +1156,11 @@ async fn outflows_and_the_halt() {
 async fn holding_periods_epochs_and_lapses() {
     // Alice and Bob subscribe 200 and 100 shares in one hand-out; Alice gets two
     // notes of 100, for the merge below.
-    let mut agent = TransferAgent::new();
+    let mut agent = TransferAgent::new(&mut rand::rng());
     let h = Harness::start(&agent);
     seed(&h, &mut agent).await;
-    let mut alice = Investor::new("INV-ALICE");
-    let mut bob = Investor::new("INV-BOB");
+    let mut alice = Investor::new("INV-ALICE", &mut rand::rng());
+    let mut bob = Investor::new("INV-BOB", &mut rand::rng());
     onboard_and_attest(&h, &mut agent, &[&alice, &bob]).await;
     aggregate_deposit(&h, &mut agent, 300 * SHARE).await;
     let relayer = h.client(RELAYER);
@@ -1191,6 +1212,7 @@ async fn holding_periods_epochs_and_lapses() {
             alice.owner(),
             alice.vpk(),
             10 * SHARE,
+            &mut rand::rng(),
         )
         .unwrap();
     relay_transfer(&relayer, &built)
@@ -1213,13 +1235,17 @@ async fn holding_periods_epochs_and_lapses() {
             &env,
             vec![note],
             [output(&bob, 5 * SHARE), output(&alice, 95 * SHARE)],
+            &mut rand::rng(),
         )
         .expect("prepare the transfer");
     let signature = alice
         .signer
         .sign_plan(&pending.plan, &pending.outputs)
         .unwrap();
-    let stale = pending.clone().finish(signature, &view, &env).unwrap();
+    let stale = pending
+        .clone()
+        .finish(signature, &view, &env, &mut rand::rng())
+        .unwrap();
     h.advance_epochs(1).await;
     let err = relay_transfer(&relayer, &stale)
         .await
@@ -1230,7 +1256,9 @@ async fn holding_periods_epochs_and_lapses() {
     );
     let view = relayer.view().await.expect("read the chain");
     let env = relayer.env().await.expect("read the pool");
-    let built = pending.finish(signature, &view, &env).unwrap();
+    let built = pending
+        .finish(signature, &view, &env, &mut rand::rng())
+        .unwrap();
     let submission = client::prove_transfer(&prover(), &built)
         .await
         .expect("prove for the new epoch");
@@ -1268,6 +1296,7 @@ async fn holding_periods_epochs_and_lapses() {
             &env,
             vec![notes[0], notes[1]],
             [output(&alice, merged), output(&alice, 0)],
+            &mut rand::rng(),
         )
         .unwrap();
     relay_transfer(&relayer, &built)
@@ -1300,8 +1329,15 @@ async fn holding_periods_epochs_and_lapses() {
     let env = relayer.env().await.expect("read the pool");
     bob.wallet.scan(&view);
     assert!(matches!(
-        bob.wallet
-            .pay(&bob.signer, &view, &env, alice.owner(), alice.vpk(), SHARE),
+        bob.wallet.pay(
+            &bob.signer,
+            &view,
+            &env,
+            alice.owner(),
+            alice.vpk(),
+            SHARE,
+            &mut rand::rng()
+        ),
         Err(ActorError::NotAttested(_))
     ));
     agent.stop_renewing(bob.owner()).expect("revoke Bob");
@@ -1321,7 +1357,13 @@ async fn holding_periods_epochs_and_lapses() {
         .unwrap()
         .clone();
     let built = agent
-        .claim(&view, &env, lapsed.commitment, ClaimAction::Freeze)
+        .claim(
+            &view,
+            &env,
+            lapsed.commitment,
+            ClaimAction::Freeze,
+            &mut rand::rng(),
+        )
         .unwrap();
     relay_transfer(&relayer, &built)
         .await
@@ -1338,6 +1380,7 @@ async fn holding_periods_epochs_and_lapses() {
                 to: agent.owner(),
                 to_vpk: agent.wallet.vpk(),
             },
+            &mut rand::rng(),
         )
         .unwrap();
     relay_transfer(&relayer, &built)
@@ -1365,13 +1408,13 @@ async fn holding_periods_epochs_and_lapses() {
 async fn onboarding_caps_and_batches() {
     // A cap of two investors. Alice and Bob are attested and Alice holds a
     // 100-share note; Carol, the third, comes later.
-    let mut agent = TransferAgent::new();
+    let mut agent = TransferAgent::new(&mut rand::rng());
     agent.max_investors = Some(2);
     let h = Harness::start(&agent);
     seed(&h, &mut agent).await;
-    let mut alice = Investor::new("INV-ALICE");
-    let bob = Investor::new("INV-BOB");
-    let carol = Investor::new("INV-CAROL");
+    let mut alice = Investor::new("INV-ALICE", &mut rand::rng());
+    let bob = Investor::new("INV-BOB", &mut rand::rng());
+    let carol = Investor::new("INV-CAROL", &mut rand::rng());
     onboard_and_attest(&h, &mut agent, &[&alice, &bob]).await;
     aggregate_deposit(&h, &mut agent, 100 * SHARE).await;
     hand_out(&h, &mut agent, &[(&alice, 100 * SHARE)]).await;
@@ -1381,7 +1424,10 @@ async fn onboarding_caps_and_batches() {
     // The agent does not read the feed in between.
     // No one reads a padding value's payloads, so any `vpk` will do: the agent
     // reads the note through the feed.
-    let (padding, padding_vpk) = (agent.padding[0], ViewingKey::random().public_key());
+    let (padding, padding_vpk) = (
+        agent.padding[0],
+        ViewingKey::random(&mut rand::rng()).public_key(),
+    );
     for (to, vpk, units) in [
         (bob.owner(), bob.vpk(), 10 * SHARE),
         (padding, padding_vpk, 5 * SHARE),
@@ -1391,7 +1437,7 @@ async fn onboarding_caps_and_batches() {
         alice.wallet.scan(&view);
         let built = alice
             .wallet
-            .pay(&alice.signer, &view, &env, to, vpk, units)
+            .pay(&alice.signer, &view, &env, to, vpk, units, &mut rand::rng())
             .unwrap();
         relay_transfer(&relayer, &built).await.expect("alice pays");
     }

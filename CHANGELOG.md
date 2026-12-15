@@ -27,6 +27,8 @@ Use `[repo]` for repository-wide changes (CI, templates, docs).
 ### [trace-recorder]
 - **Added**: optional `slot` and `context` on a sealed note, for sealring 0.4 suite v2 envelopes with several readers. Existing traces are unchanged.
 - **Added**: an optional `contracts` list in the trace header, so a trace can name each contract it calls by chain and address. Consumers show the label instead of a bare address. Header literals in the PoCs that record traces declare it empty for now.
+- **Added**: trace format v2 adds header `chapters` with a preview and recap, and `plain.label` and `plain.command`; a new `trace-consumer` wasm crate checks traces and opens sealed notes.
+- **Changed**: the six live kits move their domain and trace code into a `core/` crate that builds for wasm32, resumes a committed trace and records deterministically; their traces are recorded again, and `scripts/export.sh` builds what a consumer needs.
 
 ### [private-broadcasting]
 - **Added**: `README.md` and `REQUIREMENTS.md` for private transaction broadcasting. The first PoC is an encrypted mempool on a permissioned chain, with a private relay and a plaintext mempool as baselines; its scope is in `encrypted-mempool/SPEC.md`, whose protocol sections are still to come.

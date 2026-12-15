@@ -1,0 +1,28 @@
+[package]
+name = "resilient-private-identity-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+alloy-primitives = { version = "1.1", default-features = false, features = ["std", "serde"] }
+alloy-sol-types = { version = "1.1", default-features = false, features = ["std"] }
+ark-bn254 = "0.5"
+ark-ec = "0.5"
+ark-ff = "0.5"
+light-poseidon = "0.4"
+rand_chacha = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+trace-recorder = { path = "../../../../crates/trace-recorder" }
+wasm-bindgen = { version = "0.2", optional = true }
+zk-kit-lean-imt = "0.1.1"
+
+[features]
+# The wasm runner's exports.
+wasm = ["dep:wasm-bindgen"]

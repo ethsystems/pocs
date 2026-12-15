@@ -135,6 +135,7 @@ async fn transfer_spends_two_inputs_at_unequal_leanimt_depths() {
                     },
                 ],
             },
+            &mut rand::rng(),
         )
         .await
         .expect("transfer builds");

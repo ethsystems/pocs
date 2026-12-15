@@ -5,9 +5,6 @@
 //!   cargo run --bin e2e -- refund    # refund after TEE failure
 //!   cargo run --bin e2e -- early_refund        # happy path; Alice's refund before the timeout is refused
 //!   cargo run --bin e2e -- refund_after_claim  # happy path; Alice's refund after Bob's claim is refused
-//!
-//! `tests/e2e_traces.rs` includes this file and records each scenario's `Event` log
-//! as a demo trace.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -26,12 +23,11 @@ use tee_swap::adapters::mock_tee::MockTeeRuntime;
 use tee_swap::coordinator::SwapCoordinator;
 use tee_swap::domain::note::Note;
 use tee_swap::domain::stealth::MetaKeyPair;
-use tee_swap::domain::swap::{PartySubmission, SwapAnnouncement, SwapTerms};
+use tee_swap::domain::swap::{SwapAnnouncement, SwapTerms};
 use tee_swap::party::{prepare_claim, prepare_lock, prepare_refund, PartyRole};
 use tee_swap::ports::chain::{ChainError, ChainPort as _};
 use tee_swap::ports::prover::Prover;
 use tee_swap::ports::tee::AttestationReport;
-use tee_swap::ports::{TransferProof, TransferWitness, TxReceipt};
 use tee_swap::server::routes::SwapStatus;
 use tee_swap::server::start_server;
 use tee_swap::server::verifier::build_ra_tls_client;
@@ -124,26 +120,7 @@ pub enum Party {
     Bob,
 }
 
-/// One protocol act, in run order. The binary only prints; the trace test reads these.
-#[allow(dead_code, reason = "read by tests/e2e_traces.rs, not by the binary")]
-pub enum Event {
-    Funded { party: Party, note: Note, receipt: TxReceipt },
-    Attested(AttestationReport),
-    Locked { party: Party, note: Note, proof: TransferProof, receipt: TxReceipt },
-    Submitted { party: Party, submission: PartySubmission, reply: serde_json::Value },
-    Announced { announcement: SwapAnnouncement, receipt: TxReceipt },
-    TeeStopped,
-    /// `witness` holds the counterparty's locked note as the claimer rebuilt it.
-    Claimed { party: Party, witness: Box<TransferWitness>, proof: TransferProof, receipt: TxReceipt },
-    Refunded { party: Party, proof: TransferProof, receipt: TxReceipt },
-    /// The contract reverted a refund on-chain; `revert` names its error.
-    RefundRefused { party: Party, proof: TransferProof, receipt: TxReceipt, revert: String },
-    /// Both chains' clocks moved past the swap timeout.
-    DeadlinePassed,
-}
-
 pub struct E2eHarness {
-    pub log: Vec<Event>,
     pub chain_a: DeployedChain,
     pub chain_b: DeployedChain,
     pub alice: PartyState,
@@ -336,9 +313,10 @@ impl E2eHarness {
             alice_key.pk_x(),
             B256::ZERO,
             B256::ZERO,
+            &mut rng,
         );
         let mut tree_a = LocalMerkleTree::new();
-        let alice_fund = rpc_a.fund(alice_note.commitment().0).await?;
+        rpc_a.fund(alice_note.commitment().0).await?;
         let alice_leaf = tree_a.len() as u64;
         tree_a.insert_commitment(&alice_note.commitment());
 
@@ -350,9 +328,10 @@ impl E2eHarness {
             bob_key.pk_x(),
             B256::ZERO,
             B256::ZERO,
+            &mut rng,
         );
         let mut tree_b = LocalMerkleTree::new();
-        let bob_fund = rpc_b.fund(bob_note.commitment().0).await?;
+        rpc_b.fund(bob_note.commitment().0).await?;
         let bob_leaf = tree_b.len() as u64;
         tree_b.insert_commitment(&bob_note.commitment());
 
@@ -382,17 +361,15 @@ impl E2eHarness {
 
         let tee = MockTeeRuntime::new(sender);
         let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let tls_key = rcgen::KeyPair::generate()
+            .map_err(|e| tee_swap::server::ServerError::Cert(e.to_string()))?;
         let (server_handle, bound_addr) =
-            start_server(coordinator, &tee, addr).await?;
+            start_server(coordinator, &tee, addr, tls_key).await?;
         let base_url = format!("https://127.0.0.1:{}", bound_addr.port());
         let client = build_ra_tls_client(true);
         println!("  RA-TLS server listening at {base_url}");
 
         Ok(Self {
-            log: vec![
-                Event::Funded { party: Party::Alice, note: alice_note.clone(), receipt: alice_fund },
-                Event::Funded { party: Party::Bob, note: bob_note.clone(), receipt: bob_fund },
-            ],
             chain_a: DeployedChain {
                 chain_id: chain_id_a_b256,
                 rpc: rpc_a,
@@ -471,7 +448,6 @@ async fn warp_past_timeout(harness: &mut E2eHarness) -> Result<(), E2eError> {
     anvil_warp_time(&harness._anvil.anvil_a.endpoint(), warp_to).await?;
     anvil_warp_time(&harness._anvil.anvil_b.endpoint(), warp_to).await?;
     println!("  Both chains warped past timeout");
-    harness.log.push(Event::DeadlinePassed);
     Ok(())
 }
 
@@ -482,16 +458,17 @@ async fn refuse_refund(
     harness: &E2eHarness,
     lock: &Note,
     party: Party,
-) -> Result<Event, E2eError> {
+) -> Result<(), E2eError> {
     let (meta_key, chain) = match party {
         Party::Alice => (&harness.alice.meta_key, &harness.chain_a),
         Party::Bob => (&harness.bob.meta_key, &harness.chain_b),
     };
+    let mut rng = rand::thread_rng();
     let leaf = 1u64; // the lock is the second leaf on its chain
     let path = chain.tree.generate_proof(leaf).expect("proof for the locked note");
     // The local tree stops at the locks, so its root is one the contract still knows.
     let root = chain.tree.current_root().expect("a root");
-    let refund = prepare_refund(lock, &meta_key.sk, &path, root);
+    let refund = prepare_refund(lock, &meta_key.sk, &path, root, &mut rng);
     let proof = harness.prover.prove_transfer(&refund.witness).await?;
 
     let p = &proof.public_inputs;
@@ -522,12 +499,7 @@ async fn refuse_refund(
         .map_err(|e| ChainError::TransactionFailed(e.to_string()))?;
     assert!(!mined.status(), "the refund reverts on-chain");
     println!("  {party:?} refund refused on-chain: {revert} (tx {})", mined.transaction_hash);
-    Ok(Event::RefundRefused {
-        party,
-        proof,
-        receipt: TxReceipt { tx_hash: mined.transaction_hash, success: false },
-        revert,
-    })
+    Ok(())
 }
 
 fn revert_name(error: &alloy::contract::Error) -> String {
@@ -559,7 +531,7 @@ async fn main() -> Result<(), E2eError> {
     run(scenario).await.map(drop)
 }
 
-/// Runs `scenario` and returns the harness, which keeps both chains up and holds the log.
+/// Runs `scenario` and returns the harness, which keeps both chains up.
 pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
     println!("================== TEE Swap E2E Harness ({scenario:?}) ==================\n");
 
@@ -608,10 +580,10 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
     println!("  tee_type:    {}", attestation.tee_type);
     println!("  pubkey_hash: 0x{}...", &hex::encode(attestation.pubkey_hash.0)[..16]);
     println!("  timestamp:   {}", attestation.timestamp);
-    harness.log.push(Event::Attested(attestation));
 
     // ── Phase 7: Prepare lock transactions ──
     println!("\n[7/10] Preparing lock transactions...");
+    let mut rng = rand::thread_rng();
 
     let proof_a = harness
         .chain_a
@@ -627,6 +599,7 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
         &harness.alice.funded_note,
         &proof_a,
         root_a,
+        &mut rng,
     );
 
     let proof_b = harness
@@ -643,6 +616,7 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
         &harness.bob.funded_note,
         &proof_b,
         root_b,
+        &mut rng,
     );
 
     println!(
@@ -665,12 +639,6 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
         .transfer(&lock_proof_a.proof, &lock_proof_a.public_inputs)
         .await?;
     println!("  Alice lock tx: {} (success: {})", lock_tx_a.tx_hash, lock_tx_a.success);
-    harness.log.push(Event::Locked {
-        party: Party::Alice,
-        note: lock_a.locked_note.clone(),
-        proof: lock_proof_a,
-        receipt: lock_tx_a,
-    });
 
     let lock_proof_b = harness.prover.prove_transfer(&lock_b.witness).await?;
     println!("  Bob   lock proof generated ({} bytes)", lock_proof_b.proof.len());
@@ -680,12 +648,6 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
         .transfer(&lock_proof_b.proof, &lock_proof_b.public_inputs)
         .await?;
     println!("  Bob   lock tx: {} (success: {})", lock_tx_b.tx_hash, lock_tx_b.success);
-    harness.log.push(Event::Locked {
-        party: Party::Bob,
-        note: lock_b.locked_note.clone(),
-        proof: lock_proof_b,
-        receipt: lock_tx_b,
-    });
 
     // Insert locked note commitments into local trees (mirrors on-chain state)
     harness
@@ -715,11 +677,6 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
                 .ok_or_else(|| E2eError::Json("missing status field".into()))?;
             println!("  Alice submitted → status: {status}");
             assert_eq!(status, "pending", "first submission should be pending");
-            harness.log.push(Event::Submitted {
-                party: Party::Alice,
-                submission: lock_a.submission.clone(),
-                reply: body,
-            });
 
             // Bob submits second → expect "verified" with announcement
             let resp = harness
@@ -738,17 +695,6 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
             let announcement: SwapAnnouncement =
                 serde_json::from_value(body["announcement"].clone())
                     .map_err(|e| E2eError::Json(format!("parse announcement: {e}")))?;
-            let announce_tx: TxReceipt = serde_json::from_value(body["tx_receipt"].clone())
-                .map_err(|e| E2eError::Json(format!("parse tx_receipt: {e}")))?;
-            harness.log.push(Event::Submitted {
-                party: Party::Bob,
-                submission: lock_b.submission.clone(),
-                reply: body,
-            });
-            harness.log.push(Event::Announced {
-                announcement: announcement.clone(),
-                receipt: announce_tx,
-            });
             println!(
                 "  swap_id:         0x{}...",
                 &hex::encode(announcement.swap_id.0)[..16]
@@ -814,6 +760,7 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
                 PartyRole::A,
                 &locked_proof_b,
                 locked_root_b,
+                &mut rng,
             );
 
             // Bob (role B) claims Alice's note on chain A
@@ -825,6 +772,7 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
                 PartyRole::B,
                 &locked_proof_a,
                 locked_root_a,
+                &mut rng,
             );
 
             // Generate claim proofs
@@ -849,17 +797,10 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
                 .transfer(&claim_proof_a.proof, &claim_proof_a.public_inputs)
                 .await?;
             println!("  Alice claim tx (chain B): {} (success: {})", claim_tx_a.tx_hash, claim_tx_a.success);
-            harness.log.push(Event::Claimed {
-                party: Party::Alice,
-                witness: Box::new(claim_a.witness.clone()),
-                proof: claim_proof_a,
-                receipt: claim_tx_a,
-            });
 
             if let Scenario::EarlyRefund = scenario {
                 // Alice holds Bob's BOND now; the timeout keeps her from pulling her USD back.
-                let refused = refuse_refund(&harness, &lock_a.locked_note, Party::Alice).await?;
-                harness.log.push(refused);
+                refuse_refund(&harness, &lock_a.locked_note, Party::Alice).await?;
             }
 
             // Bob claims Alice's note on chain A
@@ -869,18 +810,11 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
                 .transfer(&claim_proof_b.proof, &claim_proof_b.public_inputs)
                 .await?;
             println!("  Bob   claim tx (chain A): {} (success: {})", claim_tx_b.tx_hash, claim_tx_b.success);
-            harness.log.push(Event::Claimed {
-                party: Party::Bob,
-                witness: Box::new(claim_b.witness.clone()),
-                proof: claim_proof_b,
-                receipt: claim_tx_b,
-            });
 
             if let Scenario::RefundAfterClaim = scenario {
                 // Past the timeout, Alice's refund would spend the note Bob already claimed.
                 warp_past_timeout(&mut harness).await?;
-                let refused = refuse_refund(&harness, &lock_a.locked_note, Party::Alice).await?;
-                harness.log.push(refused);
+                refuse_refund(&harness, &lock_a.locked_note, Party::Alice).await?;
             }
 
             println!(
@@ -917,16 +851,10 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
                 .ok_or_else(|| E2eError::Json("missing status field".into()))?;
             println!("  Alice submitted → status: {status}");
             assert_eq!(status, "pending", "first submission should be pending");
-            harness.log.push(Event::Submitted {
-                party: Party::Alice,
-                submission: lock_a.submission.clone(),
-                reply: body,
-            });
 
             // Simulate TEE crash — shut down the server before Bob can submit
             harness.server_handle.shutdown();
             println!("  TEE server shut down (simulating crash)");
-            harness.log.push(Event::TeeStopped);
             println!("  Bob cannot submit; swap will not complete");
 
             // ── Phase 10: Warp time and refund ──
@@ -957,6 +885,7 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
                 &harness.alice.meta_key.sk,
                 &locked_proof_a,
                 locked_root_a,
+                &mut rng,
             );
 
             // Bob refunds his locked note on chain B
@@ -965,6 +894,7 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
                 &harness.bob.meta_key.sk,
                 &locked_proof_b,
                 locked_root_b,
+                &mut rng,
             );
 
             // Generate refund proofs
@@ -992,11 +922,6 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
                 "  Alice refund tx (chain A): {} (success: {})",
                 refund_tx_a.tx_hash, refund_tx_a.success
             );
-            harness.log.push(Event::Refunded {
-                party: Party::Alice,
-                proof: refund_proof_a,
-                receipt: refund_tx_a,
-            });
 
             // Bob refunds on chain B
             let refund_tx_b = harness
@@ -1008,11 +933,6 @@ pub async fn run(scenario: Scenario) -> Result<E2eHarness, E2eError> {
                 "  Bob   refund tx (chain B): {} (success: {})",
                 refund_tx_b.tx_hash, refund_tx_b.success
             );
-            harness.log.push(Event::Refunded {
-                party: Party::Bob,
-                proof: refund_proof_b,
-                receipt: refund_tx_b,
-            });
 
             println!(
                 "  Alice refund output: 0x{}...",

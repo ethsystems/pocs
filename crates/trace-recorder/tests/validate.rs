@@ -307,15 +307,23 @@ fn plain_step() -> Value {
     s["plain"] = json!({
         "title": "Alice moves cash into the private account",
         "body": "Her later payments are private from here on.",
+        "label": "Deposit",
+        "command": "Deposit cash",
         "sees": {"public": "That a deposit happened, and its amount."}
     });
     s
 }
 
+/// One chapter over `steps`.
+fn chapters(steps: Value) -> Value {
+    json!([{"id": "pay", "title": "Paying", "preview": "Alice pays.", "recap": "Alice paid.", "steps": steps}])
+}
+
 #[test]
-fn accepts_plain_copy_setup_steps_and_terms() {
+fn accepts_plain_copy_setup_steps_terms_and_chapters() {
     let mut h = header();
     h["terms"] = json!([{"term": "shielded pool", "means": "one account that holds every investor's shares"}]);
+    h["chapters"] = chapters(json!([1]));
     let mut setup = plain_step();
     setup["phase"] = json!("setup");
     let mut flow = plain_step();
@@ -338,6 +346,7 @@ fn accepts_plain_copy_setup_steps_and_terms() {
     assert_eq!(trace.steps[0].phase, Phase::Setup);
     assert_eq!(trace.steps[1].phase, Phase::Flow);
     check(|_, s| *s = plain_step()).unwrap();
+    check(|h, _| h["chapters"] = chapters(json!([0]))).unwrap();
 }
 
 #[test]
@@ -364,12 +373,27 @@ fn rejects_broken_copy() {
     });
     rejects(14, |_, s| {
         *s = plain_step();
+        s["plain"]["label"] = json!(" ");
+    });
+    rejects(14, |_, s| {
+        *s = plain_step();
+        s["plain"]["command"] = json!("");
+    });
+    rejects(14, |_, s| {
+        *s = plain_step();
         s["plain"]["sees"] = json!({"regulator": "Nothing."});
     });
     rejects(14, |_, s| {
         *s = plain_step();
         s["plain"]["sees"]["public"] = json!("");
     });
+
+    rejects(12, |h, _| {
+        let chapter = chapters(json!([0]))[0].clone();
+        h["chapters"] = json!([chapter.clone(), chapter]);
+    });
+    rejects(15, |h, _| h["chapters"] = chapters(json!([])));
+    rejects(15, |h, _| h["chapters"] = chapters(json!([1])));
 
     // Copy on one step and not the next.
     let mut bare = step();
@@ -429,6 +453,10 @@ fn unknown_members_fail_to_parse() {
         |_, s| s["artifacts"][2]["extra"] = json!(1),
         |_, s| s["plain"] = json!({"title": "t", "body": "b", "extra": 1}),
         |h, _| h["terms"] = json!([{"term": "t", "means": "m", "extra": 1}]),
+        |h, _| {
+            h["chapters"] = chapters(json!([0]));
+            h["chapters"][0]["extra"] = json!(1);
+        },
         |_, s| s["phase"] = json!("teardown"),
     ] {
         assert!(matches!(check(edit), Err(Error::Json { .. })));

@@ -60,7 +60,7 @@ async fn a_relayer_cannot_substitute_the_encrypted_payload() {
                     leaf_index: deposit.output_index,
                 },
                 OwnedNote {
-                    note: Note::zero(token, alice_owner),
+                    note: Note::zero(token, alice_owner, &mut rand::rng()),
                     leaf_index: LeafIndex(0),
                 },
             ],

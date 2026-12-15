@@ -110,7 +110,7 @@ mod tests {
             chain_id: 31337,
             pool: Address::from([6; 20]),
             expiry: 7,
-            owner_key: SpendKey::random().public_key(),
+            owner_key: SpendKey::random(&mut rand::rng()).public_key(),
             nk: Fr::from(8u64),
             signature: [0; 64],
             input: InputWitness::padding(Fr::from(9u64)),

@@ -57,6 +57,7 @@ use trace_recorder::{
     Chain,
     CircuitDef,
     Codec,
+    Chapter,
     Contract,
     Event,
     Field,
@@ -253,6 +254,9 @@ pub struct Spec {
     pub setup: bool,
     pub plain_title: String,
     pub body: String,
+    pub label: Option<String>,
+    /// Kept for flow steps only: a setup step has no button.
+    pub command: Option<String>,
     pub sees: Vec<(&'static str, String)>,
     pub roles: Vec<(&'static str, &'static str)>,
     pub cells: Cells,
@@ -273,6 +277,8 @@ impl Spec {
             setup: false,
             plain_title: String::new(),
             body: String::new(),
+            label: None,
+            command: None,
             sees: vec![],
             roles: vec![],
             cells: Cells::new(),
@@ -291,9 +297,34 @@ impl Spec {
         self
     }
 
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    pub fn command(mut self, command: impl Into<String>) -> Self {
+        self.command = Some(command.into());
+        self
+    }
+
     pub fn sees(mut self, obs: &'static str, s: impl Into<String>) -> Self {
         self.sees.push((obs, s.into()));
         self
+    }
+
+    /// The same thing seen by every observer.
+    pub fn everyone_sees(self, what: &str) -> Self {
+        [
+            ("public", "The public"),
+            ("sequencer", "The sequencer"),
+            ("counterparty", "Each bank"),
+            ("agent", "Each asset agent"),
+            ("regulator", "The regulator"),
+        ]
+        .into_iter()
+        .fold(self, |spec, (obs, who)| {
+            spec.sees(obs, format!("{who} sees {what}."))
+        })
     }
 
     pub fn roles(mut self, roles: &[(&'static str, &'static str)]) -> Self {
@@ -601,6 +632,7 @@ impl Tracer {
                     means: (*means).into(),
                 })
                 .collect(),
+            chapters: Vec::new(),
         };
         Self {
             rec: Recorder::new(header),
@@ -614,6 +646,20 @@ impl Tracer {
             pending: vec![],
             zone_ids: zones.iter().map(|s| *s.env.zh().zone_id()).collect(),
         }
+    }
+
+    /// Chapters as (id, title, preview, recap, flow step indices).
+    pub fn chapters(&mut self, chapters: &[(&str, &str, &str, &str, &[usize])]) {
+        self.rec.header_mut().chapters = chapters
+            .iter()
+            .map(|(id, title, preview, recap, steps)| Chapter {
+                id: (*id).to_owned().into(),
+                title: (*title).to_owned().into(),
+                preview: (*preview).to_owned().into(),
+                recap: (*recap).to_owned().into(),
+                steps: steps.to_vec(),
+            })
+            .collect();
     }
 
     pub fn id(&mut self) -> u32 {
@@ -775,6 +821,12 @@ impl Tracer {
             plain: Some(Plain {
                 title: spec.plain_title.into(),
                 body: spec.body.into(),
+                label: spec.label.map(Into::into),
+                command: if spec.setup {
+                    None
+                } else {
+                    spec.command.map(Into::into)
+                },
                 sees: spec
                     .sees
                     .into_iter()

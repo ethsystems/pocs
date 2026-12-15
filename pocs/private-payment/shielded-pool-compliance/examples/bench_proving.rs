@@ -214,7 +214,7 @@ fn base_compliance_witness(epoch: Epoch, salt_out: Bytes32) -> ComplianceWitness
 
 fn build_deposit_witness() -> DepositWitness {
     let world = new_world();
-    let alice_sk = SpendingKey::random();
+    let alice_sk = SpendingKey::random(&mut rand::rng());
     let alice = alice_sk.derive_owner_pubkey();
     let (generation, issued_at, expires_at) = (Generation(1), 0u64, u64::MAX);
     let leaf = insert_attestation_leaf(
@@ -238,7 +238,7 @@ fn build_deposit_witness() -> DepositWitness {
     let flags =
         ReferencePolicy::evaluate(&tx, prev_state, next_state).expect("never blocks");
 
-    let output_note = Note::new(world.token, amount, alice);
+    let output_note = Note::new(world.token, amount, alice, &mut rand::rng());
     let commitment = output_note.commitment().expect("canonical");
     let velocity_nullifier = VelocityNullifier::derive(&alice_sk, epoch, seq).0;
     // `circuits/deposit/src/main.nr` calls `compliance::run(.., tx, amount, 0)`: the
@@ -251,7 +251,7 @@ fn build_deposit_witness() -> DepositWitness {
         amount_out: [amount, 0],
         exit: Bytes32::from(tx.exit),
     };
-    let new_salt = random_salt();
+    let new_salt = random_salt(&mut rand::rng());
     let new_note = ComplianceNote::<ReferencePolicy> {
         owner_pubkey: alice,
         epoch,
@@ -301,9 +301,9 @@ fn build_deposit_witness() -> DepositWitness {
 
 fn build_transfer_witness() -> TransferWitness {
     let world = new_world();
-    let alice_sk = SpendingKey::random();
+    let alice_sk = SpendingKey::random(&mut rand::rng());
     let alice = alice_sk.derive_owner_pubkey();
-    let bob = SpendingKey::random().derive_owner_pubkey();
+    let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey();
     let (generation, issued_at, expires_at) = (Generation(1), 0u64, u64::MAX);
 
     let alice_leaf = insert_attestation_leaf(
@@ -324,7 +324,7 @@ fn build_transfer_witness() -> TransferWitness {
     );
     let attestation_root = world.attestations.root().expect("nonempty");
 
-    let spent_note = Note::new(world.token, 10_000, alice);
+    let spent_note = Note::new(world.token, 10_000, alice, &mut rand::rng());
     let spent_index = world
         .commitments
         .insert(spent_note.commitment().expect("canonical"))
@@ -346,8 +346,8 @@ fn build_transfer_witness() -> TransferWitness {
         ReferencePolicy::evaluate(&tx, prev_state, next_state).expect("never blocks");
 
     let output_notes = [
-        Note::new(world.token, amount_out[0], owner_out[0]),
-        Note::new(world.token, amount_out[1], owner_out[1]),
+        Note::new(world.token, amount_out[0], owner_out[0], &mut rand::rng()),
+        Note::new(world.token, amount_out[1], owner_out[1], &mut rand::rng()),
     ];
     let commitment_out = [
         output_notes[0].commitment().expect("canonical"),
@@ -362,7 +362,7 @@ fn build_transfer_witness() -> TransferWitness {
         amount_out,
         exit: Bytes32::from(tx.exit),
     };
-    let new_salt = random_salt();
+    let new_salt = random_salt(&mut rand::rng());
     let new_note = ComplianceNote::<ReferencePolicy> {
         owner_pubkey: alice,
         epoch,
@@ -375,7 +375,7 @@ fn build_transfer_witness() -> TransferWitness {
     let compliance_commitment_out = new_note.commitment(world.tag).expect("canonical");
 
     let nullifier_0 = spent_note.nullifier(&alice_sk).expect("canonical");
-    let padding_note = Note::zero(world.token, alice);
+    let padding_note = Note::zero(world.token, alice, &mut rand::rng());
     let nullifier_1 = padding_note.nullifier(&alice_sk).expect("canonical");
 
     // This benchmark never ships a real `encryptedNotes` payload, but
@@ -445,7 +445,7 @@ fn build_transfer_witness() -> TransferWitness {
 
 fn build_withdraw_witness() -> WithdrawWitness {
     let world = new_world();
-    let alice_sk = SpendingKey::random();
+    let alice_sk = SpendingKey::random(&mut rand::rng());
     let alice = alice_sk.derive_owner_pubkey();
     let (generation, issued_at, expires_at) = (Generation(1), 0u64, u64::MAX);
     let leaf = insert_attestation_leaf(
@@ -458,7 +458,7 @@ fn build_withdraw_witness() -> WithdrawWitness {
     );
     let attestation_root = world.attestations.root().expect("nonempty");
 
-    let spent_note = Note::new(world.token, 5_000, alice);
+    let spent_note = Note::new(world.token, 5_000, alice, &mut rand::rng());
     let spent_index = world
         .commitments
         .insert(spent_note.commitment().expect("canonical"))
@@ -488,7 +488,7 @@ fn build_withdraw_witness() -> WithdrawWitness {
         amount_out: [amount, 0],
         exit: Bytes32::from(tx.exit),
     };
-    let new_salt = random_salt();
+    let new_salt = random_salt(&mut rand::rng());
     let new_note = ComplianceNote::<ReferencePolicy> {
         owner_pubkey: alice,
         epoch,
@@ -535,10 +535,10 @@ fn build_withdraw_witness() -> WithdrawWitness {
 
 fn build_withdraw_blocked_witness() -> BlockedWithdrawWitness {
     let world = new_world();
-    let alice_sk = SpendingKey::random();
+    let alice_sk = SpendingKey::random(&mut rand::rng());
     let alice = alice_sk.derive_owner_pubkey();
 
-    let spent_note = Note::new(world.token, 2_500, alice);
+    let spent_note = Note::new(world.token, 2_500, alice, &mut rand::rng());
     let spent_index = world
         .commitments
         .insert(spent_note.commitment().expect("canonical"))
