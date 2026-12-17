@@ -1,0 +1,17 @@
+[package]
+name = "pq-keccak-suite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+binius-hash.workspace = true
+binius-hash-prover.workspace = true
+digest.workspace = true
+sha3.workspace = true
+

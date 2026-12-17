@@ -1,0 +1,118 @@
+[package]
+name = "shielded_pool_pq"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+binius-core.workspace = true
+binius-field.workspace = true
+binius-frontend.workspace = true
+binius-iop.workspace = true
+binius-prover.workspace = true
+binius-transcript.workspace = true
+pq-calldata = { path = "crates/pq-calldata" }
+pq-gated-circuit = { path = "crates/pq-gated-circuit" }
+pq-keccak-suite = { path = "crates/pq-keccak-suite" }
+pq-setup = { path = "crates/pq-setup" }
+# The cross-PoC import the README states: SPC's core (actors, ports and domain types), which has
+# no barretenberg prover.
+shielded-pool-compliance-core = { path = "../shielded-pool-compliance/core" }
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+binius-iop-prover.workspace = true
+pq-yulgen = { path = "crates/pq-yulgen" }
+sha3.workspace = true
+alloy = { version = "1", features = ["providers", "signers", "contract", "sol-types", "node-bindings", "network", "rpc-types"] }
+flate2 = "1"
+hex = "0.4"
+num-bigint = "0.4"
+rand = "0.10"
+serde_json = "1"
+# SPC's scenarios (tests/common and the scenario tests, included by path) need its root crate's
+# adapters.
+shielded_pool_compliance = { path = "../shielded-pool-compliance", default-features = false, features = ["test-mocks"] }
+shielded_pool_pq = { path = ".", features = ["harness-request-check"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+trace-recorder = { path = "../../../crates/trace-recorder" }
+
+[features]
+# SPC's mock prover, for the tests that run without live proofs.
+test-mocks = ["shielded-pool-compliance-core/test-mocks"]
+# The adapter's test surface: proof fields from Rust proofs, transcripts, witness openings.
+test-helpers = []
+# The request check of SPC's tests/common (its `CHECKS_REQUESTS`): each test root that includes
+# the harness defines `harness_request_check` as `witness::check`, so every scenario request is
+# assigned to its Binius64 circuit before the mock prover proves it.
+harness-request-check = ["test-helpers"]
+
+[workspace]
+members = [
+    "crates/pq-asm",
+    "crates/pq-calldata",
+    "crates/pq-gated-circuit",
+    "crates/pq-keccak-suite",
+    "crates/pq-setup",
+    "crates/pq-yulgen",
+    "crates/pq-yulgen-fe",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+license = "MIT OR Apache-2.0"
+
+# The public binius64 fork, pinned by rev.
+[workspace.dependencies]
+binius-circuits = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-compute = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-core = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-field = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-frontend = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-hash = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-holo-prover = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-hash-prover = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-iop = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-iop-prover = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-ip = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-ip-prover = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-math = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-prover = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-spartan-frontend = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-spartan-prover = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-spartan-verifier = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-transcript = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-utils = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+binius-verifier = { git = "https://github.com/ethsystems/binius64", rev = "eb1c6c7201a93f9e2943695cfb501fe42566c64b" }
+bytes = "1"
+digest = "0.11"
+hex-literal = "1"
+sha3 = { version = "0.12", default-features = false }
+
+# Proving and its grinds run inside the binius crates, so dependencies are optimized in test
+# builds too.
+[profile.dev.package."*"]
+opt-level = 3
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+rust_2018_idioms = { level = "deny", priority = -1 }
+# SPC's tests/common, included by path, also branches on SPC's own features.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("bb-prover", "trace"))'] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

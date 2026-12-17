@@ -7,7 +7,7 @@
 
 This PoC group demonstrates privacy-preserving institutional payment protocols. Institutions can deposit, transfer, and withdraw stablecoins without exposing amounts, counterparties, or transaction patterns to public observers, while maintaining auditability for regulators.
 
-Two implementation approaches are provided, and the shielded pool approach has two research extensions building on its base construction:
+Two implementation approaches are provided, and the shielded pool approach has three research extensions building on its base construction:
 
 | Approach           | Description                                      | Location                           |
 | ------------------ | ------------------------------------------------ | ---------------------------------- |
@@ -18,6 +18,7 @@ Two implementation approaches are provided, and the shielded pool approach has t
 | ------------------------ | ------------ | -------- |
 | **Extension: PIR + epoch nullifiers** | Adds PIR over pre-spend tree reads and epoch-based recursive nullifier chains | [shielded-pool-extension/](./shielded-pool-extension/) |
 | **Extension: Compliance** | Adds attested-issuer velocity screening as an in-circuit policy, with a blocked-funds exit for lapsed or policy-blocked accounts | [shielded-pool-compliance/](./shielded-pool-compliance/) |
+| **Extension: Post-quantum proofs** | Runs the compliance extension with tagged Keccak-256 hashes, Binius64 proofs verified on-chain, and X-Wing note encryption | [shielded-pool-pq/](./shielded-pool-pq/) |
 
 ## Requirements
 
@@ -29,21 +30,22 @@ See [REQUIREMENTS.md](./REQUIREMENTS.md) for the shared requirements both approa
 - [plasma/SPEC.md](./plasma/SPEC.md): Intmax2 plasma protocol design
 - [shielded-pool-extension/SPEC.md](./shielded-pool-extension/SPEC.md): PIR + epoch nullifiers extension
 - [shielded-pool-compliance/SPEC.md](./shielded-pool-compliance/SPEC.md): Compliance extension
+- [shielded-pool-pq/SPEC.md](./shielded-pool-pq/SPEC.md): Post-quantum profile of the compliance extension
 
 ## Comparison
 
-| Aspect                | Shielded Pool                          | Plasma (Intmax)                              |
-| --------------------- | -------------------------------------- | -------------------------------------------- |
-| Deployment            | Ethereum L1                            | L2 rollup (posts roots to L1)                |
-| State model           | UTXO (commitments, nullifiers)         | UTXO (client-side balance trees)             |
-| Privacy mechanism     | ZK proofs per transaction              | ZK proofs per transaction                    |
-| Proving system        | UltraHonk via Noir/Barretenberg        | Plonky2 (recursive, transparent)             |
-| Trusted setup         | Universal (KZG SRS, not per-circuit)   | None                                         |
-| Operator required     | No, but compliance authority required  | Yes (block builder, validity prover)         |
-| Gas cost per transfer | ~181K + ~730K verification (user pays) | Off-chain (operator posts batched roots)     |
-| Proof generation      | Sub-second, client-side                | Multi-second, mix of client-side + server-side |
-| Regulatory access     | Per-note viewing keys                  | Dual-key (viewing key for audits)            |
-| Client requirements   | Wallet with local proving              | SDK with network calls to operator services  |
+| Aspect                | Shielded Pool                          | Plasma (Intmax)                              | Shielded Pool PQ |
+| --------------------- | -------------------------------------- | -------------------------------------------- | ---------- |
+| Deployment            | Ethereum L1                            | L2 rollup (posts roots to L1)                | Ethereum L1 |
+| State model           | UTXO (commitments, nullifiers)         | UTXO (client-side balance trees)             | UTXO (commitments, nullifiers) |
+| Privacy mechanism     | ZK proofs per transaction              | ZK proofs per transaction                    | ZK proofs per transaction |
+| Proving system        | UltraHonk via Noir/Barretenberg        | Plonky2 (recursive, transparent)             | Binius64 (profile R10), hash-based |
+| Trusted setup         | Universal (KZG SRS, not per-circuit)   | None                                         | None (transparent setup per circuit) |
+| Operator required     | No, but compliance authority required  | Yes (block builder, validity prover)         | No, but compliance authority required |
+| Gas cost per transfer | ~181K + ~730K verification (user pays) | Off-chain (operator posts batched roots)     | ~5.81M, of which ~4.84M verifier execution (user pays) |
+| Proof generation      | Sub-second, client-side                | Multi-second, mix of client-side + server-side | 7 to 48 min on 4 threads, client-side, ~7 GB peak memory |
+| Regulatory access     | Per-note viewing keys                  | Dual-key (viewing key for audits)            | Per-note viewing keys (X-Wing), single-key audit channel |
+| Client requirements   | Wallet with local proving              | SDK with network calls to operator services  | Wallet with local proving |
 
 ## Benchmarks
 
@@ -90,6 +92,7 @@ See each approach's README for specific limitations:
 - [plasma/README.md](./plasma/README.md)
 - [shielded-pool-extension/README.md](./shielded-pool-extension/README.md)
 - [shielded-pool-compliance/README.md](./shielded-pool-compliance/README.md)
+- [shielded-pool-pq/README.md](./shielded-pool-pq/README.md)
 
 ## References
 

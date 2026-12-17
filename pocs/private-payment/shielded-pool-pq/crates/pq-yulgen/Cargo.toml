@@ -1,0 +1,24 @@
+[package]
+name = "pq-yulgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# The verifier's position-independent blobs, generated and assembled.
+pq-asm = { path = "../pq-asm" }
+pq-keccak-suite = { path = "../pq-keccak-suite" }
+# `Points` (the Gao–Mateer points S(n) the Rust verifier folds with) fills the GMTables data
+# contracts, so the tables and the reference verifier share one source.
+binius-iop.workspace = true
+# K256 of the data contracts' code (their EXTCODEHASH, checked by the constructor).
+sha3.workspace = true
+pq-calldata = { path = "../pq-calldata" }
+# The front end composed into the Verifier.
+pq-yulgen-fe = { path = "../pq-yulgen-fe" }
+thiserror = "2"

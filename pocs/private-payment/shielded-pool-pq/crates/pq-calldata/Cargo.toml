@@ -1,0 +1,16 @@
+[package]
+name = "pq-calldata"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# The fork's profile rules (`Profile::R10`, the D0 rule, the fold arities, the grinds), which
+# fix those vk_core fields.
+binius-iop.workspace = true
+thiserror = "2"
+
+[lints]
+workspace = true

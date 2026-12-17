@@ -1,0 +1,60 @@
+[31337]
+endpoint_url = "http://localhost:8545"
+
+[31337.bool]
+use_mock_verifier = "${USE_MOCK_VERIFIER}"
+
+[31337.address]
+governance = "${GOVERNANCE}"
+timelock_controller = "${TIMELOCK_CONTROLLER}"
+guardian = "${GUARDIAN}"
+curator = "${CURATOR}"
+committee = "${COMMITTEE}"
+blocked_funds_account = "${BLOCKED_FUNDS_ACCOUNT}"
+
+[31337.bytes32]
+# POLICY_SOURCE_HASH of policy v1, the policy the Binius64 builds compile from:
+# K(TAG_POLSRC ‖ canonical(crates/pq-gated-circuit/src/policy.rs)) (SPEC.md Off-circuit hashes).
+initial_policy_source_hash = "0xff0264edf17b6c5e51b3eb4f2ffeb66513b40e67446c24bc1b2a416c5543c9c0"
+
+[31337.uint]
+epoch_seconds = 86400
+max_attestation_epochs = 7
+min_cohort_size = 10
+single_tx_threshold = 10000000000
+timelock_delay_seconds = 172800
+max_pause_epochs = 14
+max_blocked_exit_pause_epochs = 7
+pause_budget_epochs = 30
+pause_window_epochs = 90
+overlap_epochs = 2
+
+[11155111]
+endpoint_url = "${SEPOLIA_RPC_URL}"
+
+[11155111.bool]
+# Deploy.s.sol refuses mock verifiers on any chain but 31337.
+use_mock_verifier = false
+
+[11155111.address]
+governance = "${GOVERNANCE}"
+timelock_controller = "${TIMELOCK_CONTROLLER}"
+guardian = "${GUARDIAN}"
+curator = "${CURATOR}"
+committee = "${COMMITTEE}"
+blocked_funds_account = "${BLOCKED_FUNDS_ACCOUNT}"
+
+[11155111.bytes32]
+initial_policy_source_hash = "0xff0264edf17b6c5e51b3eb4f2ffeb66513b40e67446c24bc1b2a416c5543c9c0"
+
+[11155111.uint]
+epoch_seconds = 86400
+max_attestation_epochs = 7
+min_cohort_size = 10
+single_tx_threshold = 10000000000
+timelock_delay_seconds = 172800
+max_pause_epochs = 14
+max_blocked_exit_pause_epochs = 7
+pause_budget_epochs = 30
+pause_window_epochs = 90
+overlap_epochs = 2

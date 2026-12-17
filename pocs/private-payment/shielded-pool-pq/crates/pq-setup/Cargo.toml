@@ -1,0 +1,31 @@
+[package]
+name = "pq-setup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+binius-core.workspace = true
+binius-field.workspace = true
+binius-iop.workspace = true
+binius-iop-prover.workspace = true
+binius-math.workspace = true
+binius-prover.workspace = true
+binius-spartan-frontend.workspace = true
+binius-spartan-verifier.workspace = true
+binius-utils.workspace = true
+binius-verifier.workspace = true
+digest.workspace = true
+pq-calldata = { path = "../pq-calldata" }
+pq-keccak-suite = { path = "../pq-keccak-suite" }
+thiserror = { version = "2", default-features = false }
+
+[dev-dependencies]
+binius-frontend.workspace = true
+# The committed circuits, to load their setup files.
+pq-gated-circuit = { path = "../pq-gated-circuit" }

@@ -1,0 +1,33 @@
+[package]
+name = "pq-gated-circuit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+binius-circuits.workspace = true
+binius-core.workspace = true
+binius-frontend.workspace = true
+shielded-pool-compliance-core = { path = "../../../shielded-pool-compliance/core" }
+# `reference::k`: the policy source hash of a compiled-in source, off-circuit.
+sha3.workspace = true
+thiserror = "2"
+zeroize = { version = "1", default-features = false }
+
+[dev-dependencies]
+binius-field.workspace = true
+binius-prover.workspace = true
+binius-transcript.workspace = true
+binius-verifier = { workspace = true, features = ["test-grinds"] }
+hex-literal.workspace = true
+pq-keccak-suite = { path = "../pq-keccak-suite" }
+pq-calldata = { path = "../pq-calldata" }
+pq-setup = { path = "../pq-setup" }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+sha2 = { version = "0.11", default-features = false }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }

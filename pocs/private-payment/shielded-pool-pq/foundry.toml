@@ -1,0 +1,42 @@
+[profile.default]
+src = "contracts/src"
+out = "contracts/out"
+libs = ["dependencies"]
+test = "contracts/test"
+script = "contracts/script"
+cache_path = "contracts/cache"
+broadcast = "contracts/broadcast"
+gas_limit = 30000000
+# The verifier adapter pins 0.8.36, the compiler of the generated Yul verifiers; the Yul uses
+# osaka opcodes, so anvil and the tests run osaka.
+solc_version = "0.8.36"
+evm_version = "osaka"
+optimizer = true
+optimizer_runs = 100
+# SPC's contracts, scripts and test suites are imported by path (README: the cross-PoC import).
+allow_paths = ["../shielded-pool-compliance"]
+remappings = [
+    "spc/=../shielded-pool-compliance/contracts/",
+    "@openzeppelin-contracts/=dependencies/@openzeppelin-contracts-5.6.0-rc.1/",
+    "@zk-kit/=dependencies/zk-kit-v1/",
+    "forge-std/=dependencies/forge-std-1.14.0/",
+    "poseidon-solidity/=dependencies/poseidon-solidity-0.0.5/",
+]
+fs_permissions = [{ access = "read-write", path = "./" }]
+# SPC's suites are compiled as bases of the Keccak suites here; run only this PoC's.
+no_match_path = "../shielded-pool-compliance/*"
+ignored_warnings_from = ["dependencies"]
+
+# `forge script` simulates all of `run()` in one call frame; the split verifiers alone are about
+# 5M gas each to create.
+[profile.deploy]
+gas_limit = 300000000
+
+[soldeer]
+remappings_generate = false
+
+[dependencies]
+forge-std = "1.14.0"
+"@openzeppelin-contracts" = "5.6.0-rc.1"
+zk-kit = { version = "v1", git = "https://github.com/zk-kit/zk-kit.solidity.git", rev = "a171c845ec7fdc50cdd1fe96c14c27d707cdfbed" }
+poseidon-solidity = "0.0.5"
