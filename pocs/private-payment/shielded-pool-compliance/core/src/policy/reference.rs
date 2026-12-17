@@ -52,6 +52,40 @@ impl Policy for ReferencePolicy {
     }
 }
 
+/// Policy v2. Mirrors `circuits/upgrade/policy.nr`: v1's slot and aggregate flag, but a
+/// single transaction over `SINGLE_TX_THRESHOLD` is a hard block, the Noir `assert`,
+/// rather than a flag.
+pub struct UpgradePolicy;
+
+impl Policy for UpgradePolicy {
+    const K: usize = ReferencePolicy::K;
+    type State = <ReferencePolicy as Policy>::State;
+
+    fn zero() -> Self::State {
+        ReferencePolicy::zero()
+    }
+
+    /// v2's `advance` is v1's, trap on overflow included.
+    fn advance(prev: Self::State, tx: &TxFacts) -> Result<Self::State, PolicyError> {
+        ReferencePolicy::advance(prev, tx)
+    }
+
+    fn evaluate(
+        tx: &TxFacts,
+        _prev: Self::State,
+        next: Self::State,
+    ) -> Result<Flags, PolicyError> {
+        if tx.value_out > SINGLE_TX_THRESHOLD {
+            return Err(PolicyError::Blocked);
+        }
+        let mut flags = Flags::NONE;
+        if next[TOTAL] > AGGREGATE_THRESHOLD {
+            flags.insert(Flags::FLAG_AGGREGATE);
+        }
+        Ok(flags)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +162,26 @@ mod tests {
         let flags = ReferencePolicy::evaluate(&t, prev, next)
             .expect("evaluate never blocks in the reference policy");
         assert_eq!(flags.as_u64(), 3);
+    }
+
+    #[test]
+    fn v2_blocks_a_single_transaction_over_the_threshold() {
+        let prev = UpgradePolicy::zero();
+        let over = tx(SINGLE_TX_THRESHOLD + 1);
+        let next = UpgradePolicy::advance(prev, &over).expect("no overflow");
+        assert!(matches!(
+            UpgradePolicy::evaluate(&over, prev, next),
+            Err(PolicyError::Blocked)
+        ));
+    }
+
+    #[test]
+    fn v2_lets_the_threshold_through_and_still_flags_the_aggregate() {
+        let at = tx(SINGLE_TX_THRESHOLD);
+        let prev = [AGGREGATE_THRESHOLD];
+        let next = UpgradePolicy::advance(prev, &at).expect("no overflow");
+        let flags =
+            UpgradePolicy::evaluate(&at, prev, next).expect("not over the threshold");
+        assert_eq!(flags, Flags::FLAG_AGGREGATE);
     }
 }

@@ -8,6 +8,7 @@ use ark_bn254::Fr;
 
 use crate::{
     error::CryptoError,
+    ports::prover::Circuit,
     types::{
         Bytes32,
         Epoch,
@@ -18,12 +19,23 @@ fn u64_to_bytes32(v: u64) -> Bytes32 {
     Bytes32::from(v)
 }
 
+/// shielded-pool-pq SPEC "Public inputs": the leading bytes of `P` that MUST be zero
+/// for an `Address` (`P[0..12]`) and a `U64` (`P[0..24]`) input.
+const ADDRESS_ZERO_BYTES: usize = 12;
+const U64_ZERO_BYTES: usize = 24;
+
 /// How the verifier reads each 32-byte public input. Mirrors
-/// `PublicInputs.PublicInputEncoding` in the contracts.
+/// `PublicInputs.PublicInputEncoding` in the contracts; the discriminants are the
+/// shielded-pool-pq SPEC "Versioned enums" codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum PublicInputEncoding {
     /// Each input is one BN254 field element, big-endian, as UltraHonk reads it.
-    Bn254FieldV1,
+    Bn254FieldV1 = 1,
+    /// shielded-pool-pq SPEC "Public inputs": each input is its 32 bytes as four
+    /// little-endian u64 statement words. Any `Bytes32` input is valid; an `Address`
+    /// or `U64` input carries zero high bytes, so `2^64 + x` cannot verify as `x`.
+    Bytes32WordsV1 = 2,
 }
 
 impl PublicInputEncoding {
@@ -32,7 +44,15 @@ impl PublicInputEncoding {
     /// input presents the same field element to the verifier and an unseen key to
     /// whatever mapping reads the raw bytes (e.g. `nullifiers`), forking state at a
     /// value that should be unique.
-    pub fn require_canonical(self, inputs: &[Bytes32]) -> Result<(), CryptoError> {
+    ///
+    /// Under `Bytes32WordsV1` the widths come from `circuit`'s `ADDRESS_INPUTS` and
+    /// `U64_INPUTS`, the twins of the contract's per-circuit masks, and `inputs` must
+    /// number `circuit`'s `LENGTH`: a short list would skip a typed input's check.
+    pub fn require_canonical(
+        self,
+        circuit: Circuit,
+        inputs: &[Bytes32],
+    ) -> Result<(), CryptoError> {
         match self {
             Self::Bn254FieldV1 => {
                 for &input in inputs {
@@ -40,6 +60,62 @@ impl PublicInputEncoding {
                 }
                 Ok(())
             }
+            Self::Bytes32WordsV1 => {
+                let (length, addresses, u64s) = match circuit {
+                    Circuit::Deposit => (
+                        deposit::LENGTH,
+                        deposit::ADDRESS_INPUTS,
+                        deposit::U64_INPUTS,
+                    ),
+                    Circuit::Transfer => (
+                        transfer::LENGTH,
+                        transfer::ADDRESS_INPUTS,
+                        transfer::U64_INPUTS,
+                    ),
+                    Circuit::Withdraw => (
+                        gated_withdraw::LENGTH,
+                        gated_withdraw::ADDRESS_INPUTS,
+                        gated_withdraw::U64_INPUTS,
+                    ),
+                    Circuit::WithdrawBlocked => (
+                        ungated_withdraw::LENGTH,
+                        ungated_withdraw::ADDRESS_INPUTS,
+                        ungated_withdraw::U64_INPUTS,
+                    ),
+                };
+                if inputs.len() != length {
+                    return Err(CryptoError::InputCount {
+                        expected: length,
+                        actual: inputs.len(),
+                    });
+                }
+                for (i, &input) in inputs.iter().enumerate() {
+                    let zero_prefix = if u64s.contains(&i) {
+                        U64_ZERO_BYTES
+                    } else if addresses.contains(&i) {
+                        ADDRESS_ZERO_BYTES
+                    } else {
+                        0
+                    };
+                    if input.as_ref()[..zero_prefix].iter().any(|&b| b != 0) {
+                        return Err(CryptoError::NotCanonical(input));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// One `Bytes32`-typed word, such as a root or a nullifier the chain returns:
+    /// under `Bn254FieldV1` it must be below the modulus, under `Bytes32WordsV1` any
+    /// value is valid.
+    pub fn check_bytes32(self, word: Bytes32) -> Result<Bytes32, CryptoError> {
+        match self {
+            Self::Bn254FieldV1 => {
+                Fr::try_from(word)?;
+                Ok(word)
+            }
+            Self::Bytes32WordsV1 => Ok(word),
         }
     }
 }
@@ -63,6 +139,10 @@ pub mod deposit {
     pub const MIN_ACCEPTED_GENERATION: usize = 11;
     pub const PAYLOAD_COMMITMENT: usize = 12;
     pub const LENGTH: usize = 13;
+    /// Typed inputs under `Bytes32WordsV1` (shielded-pool-pq SPEC "Public inputs").
+    pub const ADDRESS_INPUTS: &[usize] = &[TOKEN];
+    pub const U64_INPUTS: &[usize] =
+        &[AMOUNT, EPOCH, EPOCH_SECONDS, MIN_ACCEPTED_GENERATION];
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Fields {
@@ -122,6 +202,9 @@ pub mod transfer {
     pub const MIN_ACCEPTED_GENERATION: usize = 12;
     pub const PAYLOAD_COMMITMENT: usize = 13;
     pub const LENGTH: usize = 14;
+    /// Typed inputs under `Bytes32WordsV1` (shielded-pool-pq SPEC "Public inputs").
+    pub const ADDRESS_INPUTS: &[usize] = &[];
+    pub const U64_INPUTS: &[usize] = &[EPOCH, EPOCH_SECONDS, MIN_ACCEPTED_GENERATION];
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Fields {
@@ -183,6 +266,10 @@ pub mod gated_withdraw {
     pub const MIN_ACCEPTED_GENERATION: usize = 12;
     pub const PAYLOAD_COMMITMENT: usize = 13;
     pub const LENGTH: usize = 14;
+    /// Typed inputs under `Bytes32WordsV1` (shielded-pool-pq SPEC "Public inputs").
+    pub const ADDRESS_INPUTS: &[usize] = &[TOKEN, RECIPIENT];
+    pub const U64_INPUTS: &[usize] =
+        &[AMOUNT, EPOCH, EPOCH_SECONDS, MIN_ACCEPTED_GENERATION];
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Fields {
@@ -237,6 +324,10 @@ pub mod ungated_withdraw {
     pub const RECIPIENT: usize = 3;
     pub const COMMITMENT_ROOT: usize = 4;
     pub const LENGTH: usize = 5;
+    /// Typed inputs under `Bytes32WordsV1`. `amount` is `U64` there, not the unchecked
+    /// field of the Noir circuit (shielded-pool-pq SPEC "Changes from SPC").
+    pub const ADDRESS_INPUTS: &[usize] = &[TOKEN, RECIPIENT];
+    pub const U64_INPUTS: &[usize] = &[AMOUNT];
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Fields {
@@ -317,9 +408,105 @@ mod tests {
         let inputs = [Bytes32::from([0u8; 32]), Bytes32::from(modulus_bytes)];
         assert!(
             PublicInputEncoding::Bn254FieldV1
-                .require_canonical(&inputs)
+                .require_canonical(Circuit::Deposit, &inputs)
                 .is_err()
         );
+    }
+
+    /// shielded-pool-pq SPEC "Canonicalization": a `Bytes32` input takes any value; a
+    /// nonzero byte in `P[0..12]` of an `Address` or `P[0..24]` of a `U64` rejects.
+    #[test]
+    fn bytes32_words_check_only_the_typed_inputs() {
+        const ENC: PublicInputEncoding = PublicInputEncoding::Bytes32WordsV1;
+        let top = Bytes32::from([0xff; 32]);
+        let mut address = [0u8; 32];
+        address[12..].fill(0xff);
+        let mut wide_u64 = [0u8; 32];
+        wide_u64[23] = 1;
+
+        let cases: [(Circuit, usize, &[usize], &[usize]); 4] = [
+            (
+                Circuit::Deposit,
+                deposit::LENGTH,
+                deposit::ADDRESS_INPUTS,
+                deposit::U64_INPUTS,
+            ),
+            (
+                Circuit::Transfer,
+                transfer::LENGTH,
+                transfer::ADDRESS_INPUTS,
+                transfer::U64_INPUTS,
+            ),
+            (
+                Circuit::Withdraw,
+                gated_withdraw::LENGTH,
+                gated_withdraw::ADDRESS_INPUTS,
+                gated_withdraw::U64_INPUTS,
+            ),
+            (
+                Circuit::WithdrawBlocked,
+                ungated_withdraw::LENGTH,
+                ungated_withdraw::ADDRESS_INPUTS,
+                ungated_withdraw::U64_INPUTS,
+            ),
+        ];
+        for (circuit, length, addresses, u64s) in cases {
+            let valid: Vec<Bytes32> = (0..length)
+                .map(|i| {
+                    if u64s.contains(&i) {
+                        Bytes32::from(u64::MAX)
+                    } else if addresses.contains(&i) {
+                        Bytes32::from(address)
+                    } else {
+                        top
+                    }
+                })
+                .collect();
+            assert!(
+                ENC.require_canonical(circuit, &valid).is_ok(),
+                "{circuit:?}"
+            );
+            let mut long = valid.clone();
+            long.push(Bytes32::from(0u64));
+            for wrong in [&valid[..length - 1], &long[..]] {
+                assert!(
+                    matches!(
+                        ENC.require_canonical(circuit, wrong),
+                        Err(CryptoError::InputCount { expected, actual })
+                            if expected == length && actual == wrong.len()
+                    ),
+                    "{circuit:?} with {} inputs",
+                    wrong.len()
+                );
+            }
+            assert!(
+                PublicInputEncoding::Bn254FieldV1
+                    .require_canonical(circuit, &valid)
+                    .is_err()
+            );
+
+            for &i in addresses {
+                let mut bad = valid.clone();
+                let mut word = address;
+                word[11] = 1;
+                bad[i] = Bytes32::from(word);
+                assert!(
+                    ENC.require_canonical(circuit, &bad).is_err(),
+                    "{circuit:?} {i}"
+                );
+            }
+            for &i in u64s {
+                let mut bad = valid.clone();
+                bad[i] = Bytes32::from(wide_u64);
+                assert!(
+                    ENC.require_canonical(circuit, &bad).is_err(),
+                    "{circuit:?} {i}"
+                );
+            }
+        }
+        assert_eq!(gated_withdraw::ADDRESS_INPUTS, &[1, 3]);
+        assert_eq!(deposit::U64_INPUTS, &[2, 6, 7, 11]);
+        assert_eq!(transfer::U64_INPUTS, &[7, 8, 12]);
     }
 
     #[test]
@@ -327,7 +514,7 @@ mod tests {
         let inputs = [Bytes32::from([0u8; 32]), Bytes32::from([1u8; 32])];
         assert!(
             PublicInputEncoding::Bn254FieldV1
-                .require_canonical(&inputs)
+                .require_canonical(Circuit::Deposit, &inputs)
                 .is_ok()
         );
     }

@@ -7,7 +7,11 @@ use rand::CryptoRng;
 
 use crate::{
     error::CryptoError,
-    hash::HashScheme,
+    hash::{
+        HashScheme,
+        keccak_tagged,
+        tags,
+    },
     poseidon::{
         poseidon2,
         poseidon4,
@@ -89,6 +93,17 @@ impl Note {
                     poseidon4(Fr::from(self.token), Fr::from(self.amount), owner, salt);
                 Ok(Bytes32::from(hash))
             }
+            // shielded-pool-pq SPEC "Hashes" and "Amounts": `token` as its 20 raw
+            // bytes and the amount as `le16`, whose high 8 bytes a u64 leaves zero.
+            HashScheme::KeccakPqspV1 => Ok(keccak_tagged(
+                &tags::CM,
+                &[
+                    self.token.as_ref(),
+                    &u128::from(self.amount).to_le_bytes(),
+                    self.owner_pubkey.as_bytes32().as_ref(),
+                    self.salt.as_ref(),
+                ],
+            )),
         }
     }
 
@@ -100,9 +115,13 @@ impl Note {
         let commitment = self.commitment(scheme)?;
         match scheme {
             HashScheme::PoseidonBn254V1 => {
-                let hash = poseidon2(Fr::try_from(commitment)?, spending_key.field());
+                let hash = poseidon2(Fr::try_from(commitment)?, spending_key.field()?);
                 Ok(Bytes32::from(hash))
             }
+            HashScheme::KeccakPqspV1 => Ok(keccak_tagged(
+                &tags::NF,
+                &[commitment.as_ref(), &spending_key.to_bytes()],
+            )),
         }
     }
 }
@@ -115,7 +134,7 @@ mod tests {
 
     fn subject() -> (SpendingKey, OwnerPubkey) {
         let sk = SpendingKey::random(&mut rand::rng());
-        let pk = sk.derive_owner_pubkey(SCHEME);
+        let pk = sk.derive_owner_pubkey(SCHEME).expect("a canonical key");
         (sk, pk)
     }
 
@@ -143,6 +162,37 @@ mod tests {
         assert_eq!(
             note.nullifier(SCHEME, &sk).unwrap(),
             note.nullifier(SCHEME, &sk).unwrap()
+        );
+    }
+
+    /// shielded-pool-pq SPEC "Hashes": `commitment` is 112 bytes with the raw token and
+    /// `le16(amount)`; `nullifier` is 96 bytes.
+    #[test]
+    fn keccak_commitment_and_nullifier_follow_the_spec_preimages() {
+        const KECCAK: HashScheme = HashScheme::KeccakPqspV1;
+        let sk = SpendingKey::from_bytes(KECCAK, [0xee; 32]).expect("any key");
+        let owner = sk
+            .derive_owner_pubkey(KECCAK)
+            .expect("any key under Keccak");
+        let salt = Bytes32::from([0xab; 32]);
+        let note = Note::with_salt(Address::from([0x11; 20]), u64::MAX, owner, salt);
+
+        let mut le16 = [0u8; 16];
+        le16[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let commitment = crate::hash::spec_keccak(
+            &[
+                &tags::CM,
+                &[0x11; 20],
+                &le16,
+                owner.as_bytes32().as_ref(),
+                salt.as_ref(),
+            ],
+            112,
+        );
+        assert_eq!(note.commitment(KECCAK).unwrap(), commitment);
+        assert_eq!(
+            note.nullifier(KECCAK, &sk).unwrap(),
+            crate::hash::spec_keccak(&[&tags::NF, commitment.as_ref(), &[0xee; 32]], 96)
         );
     }
 

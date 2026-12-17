@@ -3,7 +3,11 @@ use std::path::Path;
 use ark_bn254::Fr;
 
 use crate::{
-    hash::HashScheme,
+    hash::{
+        HashScheme,
+        keccak_tagged,
+        tags,
+    },
     poseidon::{
         fr_from_be_bytes,
         poseidon2,
@@ -28,13 +32,39 @@ fn canonicalize(source: &str) -> Vec<u8> {
     canonical.into_bytes()
 }
 
-/// A `Poseidon1` image over the canonicalized bytes of the policy source at `path`, so
-/// the in-circuit `POLICY_SOURCE_HASH` constant and this value compare as field elements.
+const EMPTY_CANONICAL_SOURCE: &[u8] = b"\n";
+
+/// shielded-pool-pq SPEC "Off-circuit hashes", steps 1 to 5, on bytes. Differs from
+/// [`canonicalize`] on purpose: it deletes a lone `0x0d`, trims only `0x20` and `0x09`,
+/// and drops trailing lines that trimming empties.
+fn canonicalize_bytes(source: &[u8]) -> Vec<u8> {
+    let without_cr: Vec<u8> = source.iter().copied().filter(|&b| b != b'\r').collect();
+    let mut lines: Vec<&[u8]> = without_cr
+        .split(|&b| b == b'\n')
+        .map(|line| {
+            let end = line
+                .iter()
+                .rposition(|&b| b != b' ' && b != b'\t')
+                .map_or(0, |i| i + 1);
+            &line[..end]
+        })
+        .collect();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    let mut canonical = lines.join(&b'\n');
+    canonical.push(b'\n');
+    canonical
+}
+
+/// Under `PoseidonBn254V1`, a `Poseidon1` image over the canonicalized bytes of the
+/// policy source at `path`, so the in-circuit `POLICY_SOURCE_HASH` constant and this
+/// value compare as field elements. Under `KeccakPqspV1`, `K(TAG_POLSRC ‖
+/// canonical_source)`.
 pub fn policy_source_hash(scheme: HashScheme, path: &Path) -> std::io::Result<Bytes32> {
-    let source = std::fs::read_to_string(path)?;
-    let canonical = canonicalize(&source);
     match scheme {
         HashScheme::PoseidonBn254V1 => {
+            let canonical = canonicalize(&std::fs::read_to_string(path)?);
             let mut acc = Fr::from(0u64);
             // 31, not 32: keeps every big-endian-padded chunk below the BN254 modulus,
             // so interpreting it as an Fr is infallible by construction.
@@ -44,6 +74,18 @@ pub fn policy_source_hash(scheme: HashScheme, path: &Path) -> std::io::Result<By
                 acc = poseidon2(acc, fr_from_be_bytes(&padded));
             }
             Ok(Bytes32::from(acc))
+        }
+        HashScheme::KeccakPqspV1 => {
+            let canonical = canonicalize_bytes(&std::fs::read(path)?);
+            // shielded-pool-pq SPEC "Off-circuit hashes": an empty canonical source,
+            // the single byte `0x0a`, MUST be rejected.
+            if canonical == EMPTY_CANONICAL_SOURCE {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "policy source is empty after canonicalization",
+                ));
+            }
+            Ok(keccak_tagged(&tags::POLSRC, &[&canonical]))
         }
     }
 }
@@ -91,6 +133,23 @@ mod tests {
         assert_ne!(
             policy_source_hash(SCHEME, a.path()).expect("read fixture a"),
             policy_source_hash(SCHEME, b.path()).expect("read fixture b")
+        );
+    }
+
+    /// shielded-pool-pq SPEC "Off-circuit hashes": every lone `0x0d` goes, only `0x20`
+    /// and `0x09` are trimmed, and lines that trimming empties drop off the end.
+    #[test]
+    fn keccak_canonicalization_follows_the_spec_steps() {
+        assert_eq!(
+            canonicalize_bytes(b"a\r\rb \t\n\x0bc\x0c  \r\n  \t\n\n"),
+            b"ab\n\x0bc\x0c\n"
+        );
+        assert_eq!(canonicalize_bytes(b""), b"\n");
+
+        let file = write_fixture("fn f() {}  \r\n \n");
+        assert_eq!(
+            policy_source_hash(HashScheme::KeccakPqspV1, file.path()).expect("read"),
+            crate::hash::spec_keccak(&[&tags::POLSRC, b"fn f() {}\n"], 42)
         );
     }
 

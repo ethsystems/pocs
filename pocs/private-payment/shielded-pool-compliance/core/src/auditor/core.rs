@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 
 use crate::{
+    crypto::encryption::Kem,
     domain::{
         keys::{
             AuditViewingKey,
@@ -42,8 +43,12 @@ pub struct Auditor {
 }
 
 impl Auditor {
-    pub fn new(audit_key: AuditViewingKey, profile: Profile) -> Self {
-        Self { audit_key, profile }
+    /// Refuses an audit key that is not a `profile.audit_cipher` key.
+    pub fn new(audit_key: AuditViewingKey, profile: Profile) -> Result<Self, Error> {
+        if audit_key.kem() != Kem::from(profile.audit_cipher) {
+            return Err(Error::WrongKeyCipher(profile.audit_cipher));
+        }
+        Ok(Self { audit_key, profile })
     }
 
     /// Decrypts one `0x03` element into its opening and the `committeeVersion` it
@@ -231,6 +236,7 @@ mod tests {
                 LeafIndex,
                 MerklePath,
                 MerkleStore,
+                TreeCap,
             },
             registry::{
                 AttestationRecord,
@@ -311,6 +317,7 @@ mod tests {
         fn current_attestation(
             &self,
             owner_pubkey: OwnerPubkey,
+            _at: Option<crate::ports::chain::BlockPin>,
         ) -> impl Future<Output = Result<Option<AttestationRecord>, ChainError>> + Send
         {
             let record = self.0.get(&owner_key(owner_pubkey)).cloned();
@@ -329,6 +336,9 @@ mod tests {
         version: u64,
     }
     impl AuditEncryptor for FakeAuditEncryptor {
+        fn cipher(&self) -> crate::crypto::encryption::AuditCipher {
+            self.pubkey.cipher()
+        }
         fn committee_version(&self) -> u64 {
             self.version
         }
@@ -379,11 +389,15 @@ mod tests {
 
     #[tokio::test]
     async fn reconstructs_a_subjects_chain_from_committee_ciphertexts_alone() {
-        let commitments = TestTree::new(SCHEME);
-        let attestations = TestTree::new(SCHEME);
+        let commitments = TestTree::new(SCHEME, TreeCap::CircuitDepthV1);
+        let attestations = TestTree::new(SCHEME, TreeCap::CircuitDepthV1);
         let alice_sk = SpendingKey::random(&mut rand::rng());
-        let alice = alice_sk.derive_owner_pubkey(SCHEME);
-        let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
+        let alice = alice_sk
+            .derive_owner_pubkey(SCHEME)
+            .expect("a canonical key");
+        let bob = SpendingKey::random(&mut rand::rng())
+            .derive_owner_pubkey(SCHEME)
+            .expect("a canonical key");
         let attester = Address::from([0xaa; 20]);
 
         let alice_record = register_attestation(&attestations, alice, attester);
@@ -430,7 +444,12 @@ mod tests {
                 viewing_key: ViewingKey::random(PROFILE.note_cipher, &mut rand::rng()),
             },
             PROFILE,
-        );
+            crate::policy::KnownPolicies::new([(
+                policy_source_hash,
+                crate::policy::PolicyVersion::V1,
+            )]),
+        )
+        .expect("keys and trees fit the profile");
 
         let note = Note::new(token, 10_000, alice, &mut rand::rng());
         let leaf_index = wallet
@@ -489,7 +508,8 @@ mod tests {
             };
         }
 
-        let auditor = Auditor::new(audit_secret, PROFILE);
+        let auditor =
+            Auditor::new(audit_secret, PROFILE).expect("the key fits the profile");
         let tag = state_tag::<ReferencePolicy>(SCHEME, policy_source_hash).unwrap();
 
         // No chain exists in this unit test, so the anchor set is built the same way
@@ -532,10 +552,23 @@ mod tests {
     }
 
     #[test]
+    fn new_refuses_an_audit_key_of_another_cipher() {
+        let key = AuditViewingKey::random(
+            crate::crypto::encryption::AuditCipher::SealringXWingV1,
+            &mut rand::rng(),
+        );
+        assert!(matches!(
+            Auditor::new(key, PROFILE),
+            Err(Error::WrongKeyCipher(cipher)) if cipher == PROFILE.audit_cipher
+        ));
+    }
+
+    #[test]
     fn decrypt_committee_element_rejects_the_wrong_kind() {
         let audit_secret =
             AuditViewingKey::random(PROFILE.audit_cipher, &mut rand::rng());
-        let auditor = Auditor::new(audit_secret, PROFILE);
+        let auditor =
+            Auditor::new(audit_secret, PROFILE).expect("the key fits the profile");
         let element = PayloadElement {
             kind: PayloadKind::ValueNote,
             ciphertext: vec![0u8; 4],
@@ -555,9 +588,12 @@ mod tests {
         let audit_secret =
             AuditViewingKey::random(PROFILE.audit_cipher, &mut rand::rng());
         let audit_pubkey = audit_secret.public_key();
-        let auditor = Auditor::new(audit_secret, PROFILE);
+        let auditor =
+            Auditor::new(audit_secret, PROFILE).expect("the key fits the profile");
 
-        let subject = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
+        let subject = SpendingKey::random(&mut rand::rng())
+            .derive_owner_pubkey(SCHEME)
+            .expect("a canonical key");
         let epoch = Epoch(1);
         let plaintext = CompliancePlaintext {
             owner_pubkey: subject,
@@ -613,11 +649,15 @@ mod tests {
     }
 
     async fn build_two_transfer_chain() -> TestChain {
-        let commitments = TestTree::new(SCHEME);
-        let attestations = TestTree::new(SCHEME);
+        let commitments = TestTree::new(SCHEME, TreeCap::CircuitDepthV1);
+        let attestations = TestTree::new(SCHEME, TreeCap::CircuitDepthV1);
         let alice_sk = SpendingKey::random(&mut rand::rng());
-        let alice = alice_sk.derive_owner_pubkey(SCHEME);
-        let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
+        let alice = alice_sk
+            .derive_owner_pubkey(SCHEME)
+            .expect("a canonical key");
+        let bob = SpendingKey::random(&mut rand::rng())
+            .derive_owner_pubkey(SCHEME)
+            .expect("a canonical key");
         let attester = Address::from([0xaa; 20]);
 
         let alice_record = register_attestation(&attestations, alice, attester);
@@ -665,7 +705,12 @@ mod tests {
                 viewing_key: ViewingKey::random(PROFILE.note_cipher, &mut rand::rng()),
             },
             PROFILE,
-        );
+            crate::policy::KnownPolicies::new([(
+                policy_source_hash,
+                crate::policy::PolicyVersion::V1,
+            )]),
+        )
+        .expect("keys and trees fit the profile");
 
         let note = Note::new(token, 10_000, alice, &mut rand::rng());
         let leaf_index = wallet
@@ -724,7 +769,8 @@ mod tests {
             };
         }
 
-        let auditor = Auditor::new(audit_secret, PROFILE);
+        let auditor =
+            Auditor::new(audit_secret, PROFILE).expect("the key fits the profile");
         let tag = state_tag::<ReferencePolicy>(SCHEME, policy_source_hash).unwrap();
 
         let mut anchors = BTreeSet::new();

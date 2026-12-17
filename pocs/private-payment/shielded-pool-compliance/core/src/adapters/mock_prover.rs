@@ -16,6 +16,7 @@ use crate::{
         Circuit,
         CircuitProof,
         ProofRequest,
+        ProofSystem,
         Prover,
     },
     types::Bytes32,
@@ -45,11 +46,15 @@ fn mock_proof_bytes(circuit: Circuit, public_inputs: &[Bytes32]) -> [u8; PROOF_L
 
 /// Test double for `Prover`. `prove` and `verify` are inverses of each other over the
 /// same `(circuit, public_inputs)`, so a test can assert both acceptance and
-/// rejection without a real backend.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct MockProver;
+/// rejection without a real backend. It holds the proof system it stands in for.
+#[derive(Debug, Clone, Copy)]
+pub struct MockProver(pub ProofSystem);
 
 impl Prover for MockProver {
+    fn proof_system(&self) -> ProofSystem {
+        self.0
+    }
+
     fn prove(&self, request: &ProofRequest) -> Result<CircuitProof, ProverError> {
         let public_inputs = request.public_inputs();
         let proof = mock_proof_bytes(request.circuit(), &public_inputs).to_vec();
@@ -147,7 +152,7 @@ mod tests {
 
     #[test]
     fn prove_then_verify_accepts() {
-        let prover = MockProver;
+        let prover = MockProver(ProofSystem::UltraHonkV1);
         let request = deposit_request();
         let proof = prover.prove(&request).expect("mock prove never fails");
         let ok = prover
@@ -158,7 +163,7 @@ mod tests {
 
     #[test]
     fn verify_rejects_a_proof_with_tampered_public_inputs() {
-        let prover = MockProver;
+        let prover = MockProver(ProofSystem::UltraHonkV1);
         let request = deposit_request();
         let mut proof = prover.prove(&request).expect("mock prove never fails");
         proof.public_inputs[0] = Bytes32::from([0xffu8; 32]);
@@ -170,7 +175,7 @@ mod tests {
 
     #[test]
     fn verify_rejects_a_proof_checked_against_the_wrong_circuit() {
-        let prover = MockProver;
+        let prover = MockProver(ProofSystem::UltraHonkV1);
         let request = deposit_request();
         let proof = prover.prove(&request).expect("mock prove never fails");
         let ok = prover
@@ -181,7 +186,7 @@ mod tests {
 
     #[test]
     fn verify_errors_on_a_malformed_proof_length() {
-        let prover = MockProver;
+        let prover = MockProver(ProofSystem::UltraHonkV1);
         let proof = CircuitProof {
             proof: vec![0u8; 4],
             public_inputs: vec![],

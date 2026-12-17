@@ -6,7 +6,10 @@ mod common;
 use alloy::primitives::U256;
 
 use common::{
-    proof_backend::use_mock_proofs,
+    proof_backend::{
+        CHECKS_REQUESTS,
+        use_mock_proofs,
+    },
     *,
 };
 use shielded_pool_compliance::{
@@ -27,18 +30,21 @@ const DEPOSIT: u64 = 9_000_000_000;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lapsed_attestation_closes_every_gated_path_and_leaves_the_blocked_exit() {
-    if use_mock_proofs() {
+    if use_mock_proofs() && !CHECKS_REQUESTS {
         // The mock prover never evaluates the attestation gadget, so the whole point of
         // this scenario, that the lapse is what makes the witness unsatisfiable, would
-        // pass vacuously.
-        eprintln!("skipped: needs real proofs (VCCM_USE_MOCK_PROOFS is set)");
+        // pass vacuously. A harness that checks each request on the circuit first does
+        // evaluate it, so there the scenario runs on mocks too.
+        eprintln!(
+            "skipped: needs real proofs or a request check (VCCM_USE_MOCK_PROOFS is set)"
+        );
         return;
     }
 
     let issue_epoch = base_epoch();
     let stage = Stage::open(issue_epoch).await;
-    let mut alice = TestWallet::new();
-    let bob = TestWallet::new();
+    let mut alice = TestWallet::new(&stage.ctx);
+    let bob = TestWallet::new(&stage.ctx);
     let cohort = enroll(&stage, &[&alice, &bob]).await;
     mint_and_approve(&stage.harness, &stage.deployment, DEPLOYER, DEPOSIT).await;
 
@@ -97,7 +103,7 @@ async fn a_lapsed_attestation_closes_every_gated_path_and_leaves_the_blocked_exi
 
     let nullifier = deposit
         .note
-        .nullifier(SCHEME, &alice.spending_key)
+        .nullifier(stage.profile().hash, &alice.spending_key)
         .expect("nullifier");
     assert_eq!(
         blocked_balance(&stage.harness, &stage.deployment, nullifier).await,
@@ -174,16 +180,23 @@ async fn a_lapsed_attestation_closes_every_gated_path_and_leaves_the_blocked_exi
 
 /// The wallet returns a typed error and no proof exists: the failure is the circuit
 /// refusing to accept a witness built against a lapsed attestation, not a submission
-/// the chain happened to reject.
+/// the chain happened to reject. The error chain names the failed assertion: the Noir
+/// message `attestation expired`, or an assertion name with the same words joined by
+/// `_`.
 #[track_caller]
 fn assert_lapsed(error: Option<wallet::Error>, path: &str) {
     let error = error.unwrap_or_else(|| panic!("{path} must not produce a proof"));
     let wallet::Error::Prover(ProverError::Backend(source)) = &error else {
         panic!("{path}: expected a prover backend failure, got {error:?}");
     };
-    let message = source.to_string();
+    let mut message = source.to_string();
+    let mut cause = source.source();
+    while let Some(e) = cause {
+        message = format!("{message}: {e}");
+        cause = e.source();
+    }
     assert!(
-        message.contains("attestation expired"),
+        message.replace('_', " ").contains("attestation expired"),
         "{path}: expected the lapsed-attestation assertion, got: {message}"
     );
 }

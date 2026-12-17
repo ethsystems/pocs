@@ -7,7 +7,9 @@
 use rand::CryptoRng;
 
 use crate::{
+    crypto::encryption::Kem,
     domain::{
+        attestation::AttestationLeaf,
         compliance_note::{
             ComplianceNote,
             Facts,
@@ -44,23 +46,32 @@ use crate::{
         },
     },
     policy::{
+        KnownPolicies,
         Policy,
+        PolicyOutcome,
+        PolicyVersion,
+        TxFacts,
         commit::state_tag,
         reference::ReferencePolicy,
     },
     ports::{
         audit::AuditEncryptor,
         chain::{
+            BlockPin,
             ChainReader,
+            ChainSnapshot,
             PolicyPair,
-            RegistrySnapshot,
         },
         clock::Clock,
         merkle::{
             MerklePath,
             MerkleStore,
+            Side,
         },
-        prover::ProofRequest,
+        prover::{
+            Circuit,
+            ProofRequest,
+        },
         registry::AttestationSource,
     },
     profile::Profile,
@@ -100,49 +111,85 @@ pub struct Wallet<C: MerkleStore, A: MerkleStore> {
     current_note_leaf: Option<crate::ports::merkle::LeafIndex>,
     keys: WalletKeys,
     profile: Profile,
+    policies: KnownPolicies,
 }
 
-struct ChainContext {
-    registry: RegistrySnapshot,
-    policy: PolicyPair,
-}
-
+/// The epoch, registry values and effective policy, read at one block.
 async fn read_chain_context(
     chain: &impl ChainReader,
     local_epoch: Epoch,
-) -> Result<ChainContext, Error> {
-    let chain_epoch = chain.current_epoch().await?;
-    if chain_epoch != local_epoch {
+) -> Result<ChainSnapshot, Error> {
+    let snapshot = chain.snapshot().await?;
+    if snapshot.epoch != local_epoch {
         return Err(Error::EpochMismatch {
             local: local_epoch,
-            chain: chain_epoch,
+            chain: snapshot.epoch,
         });
     }
-    let registry = chain.registry_values().await?;
-    let policy = chain.effective_policy().await?;
-    Ok(ChainContext { registry, policy })
+    Ok(snapshot)
 }
 
 impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
-    /// `commitments` and `attestations` must hash with `profile.hash`.
+    /// Refuses `commitments` or `attestations` unless they hash with `profile.hash`,
+    /// viewing keys that are not `profile.note_cipher` keys, and a spending key that
+    /// is not a word of `profile.hash`. `policies` are the policies the wallet proves
+    /// under; it refuses any other the pool names.
     pub fn new(
         commitments: C,
         attestations: A,
         keys: WalletKeys,
         profile: Profile,
-    ) -> Self {
-        Self {
+        policies: KnownPolicies,
+    ) -> Result<Self, Error> {
+        for tree in [commitments.scheme(), attestations.scheme()] {
+            if tree != profile.hash {
+                return Err(Error::WrongTreeScheme {
+                    tree,
+                    profile: profile.hash,
+                });
+            }
+        }
+        let kem = Kem::from(profile.note_cipher);
+        if keys.viewing_key.kem() != kem || keys.compliance_viewing_key.kem() != kem {
+            return Err(Error::WrongKeyCipher(profile.note_cipher));
+        }
+        keys.owner_pubkey(profile.hash)?;
+        Ok(Self {
             commitments,
             attestations,
             current_note: None,
             current_note_leaf: None,
             keys,
             profile,
-        }
+            policies,
+        })
+    }
+
+    /// Learns a policy governance has queued, so the wallet proves under it once the
+    /// pool makes it effective.
+    pub fn know_policy(&mut self, source_hash: Bytes32, version: PolicyVersion) {
+        self.policies.insert(source_hash, version);
+    }
+
+    /// The next policy state and its flags under the policy the pool names. Runs before
+    /// any merkle lookup or prover call, so a blocked transaction never leaves the wallet.
+    fn apply_policy(
+        &self,
+        policy: PolicyPair,
+        tx: &TxFacts,
+        prev: PolicyState,
+    ) -> Result<PolicyOutcome, Error> {
+        let version = self
+            .policies
+            .version_of(policy.policy_source_hash)
+            .ok_or(Error::UnknownPolicy(policy.policy_source_hash))?;
+        version.apply(tx, prev).map_err(Error::PolicyBlocked)
     }
 
     pub fn owner_pubkey(&self) -> OwnerPubkey {
-        self.keys.owner_pubkey(self.profile.hash)
+        self.keys
+            .owner_pubkey(self.profile.hash)
+            .expect("a wallet's spending key is a word of its profile's scheme")
     }
 
     fn state_tag(&self, policy_source_hash: Bytes32) -> Result<Bytes32, Error> {
@@ -259,18 +306,44 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
         }
     }
 
-    /// Fetches the current attestation instance covering `owner`, its inclusion proof,
-    /// and its attester's revocation status.
+    /// Fetches the attestation instance covering `owner` at `at`, the build's snapshot
+    /// block, its inclusion proof, and its attester's revocation status. The proof
+    /// comes from the local tree as it stands now, so its root must be the snapshot's
+    /// `attestation_root`, the root the proof is checked against.
     async fn attestation_witness(
         &self,
         attestation_source: &impl AttestationSource,
         owner: OwnerPubkey,
+        at: Option<BlockPin>,
+        attestation_root: Bytes32,
     ) -> Result<AttestationWitness, Error> {
         let record = attestation_source
-            .current_attestation(owner)
+            .current_attestation(owner, at)
             .await?
             .ok_or(Error::NoAttestation(owner))?;
         let attestation_proof = self.attestations.get_proof(record.leaf_index)?;
+        let leaf = AttestationLeaf {
+            owner_pubkey: owner,
+            attester: record.attester,
+            generation: record.generation,
+            issued_at: record.issued_at,
+            expires_at: record.expires_at,
+        }
+        .hash(self.profile.hash)?;
+        let path_root =
+            attestation_proof
+                .steps()
+                .iter()
+                .fold(leaf, |node, step| match step.side {
+                    Side::Left => self.profile.hash.hash_node(node, step.sibling),
+                    Side::Right => self.profile.hash.hash_node(step.sibling, node),
+                });
+        if path_root != attestation_root {
+            return Err(Error::AttestationRootMismatch {
+                path: path_root,
+                snapshot: attestation_root,
+            });
+        }
         Ok(AttestationWitness {
             attester: record.attester,
             generation: record.generation,
@@ -307,6 +380,9 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
         value_notes: &[(ViewingPubkey, ValueNotePlaintext)],
         rng: &mut impl CryptoRng,
     ) -> Result<Payload, Error> {
+        if audit.cipher() != self.profile.audit_cipher {
+            return Err(Error::WrongAuditCipher(self.profile.audit_cipher));
+        }
         let mut elements = Vec::with_capacity(value_notes.len() + 2);
         let value_note_kind = PayloadKind::ValueNote;
         for (viewing_pubkey, plaintext) in value_notes {
@@ -348,17 +424,20 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
     /// Self-owned outputs (a deposit's minted note, or a transfer's change) always use
     /// the wallet's own `viewing_key`, regardless of what a caller-supplied
     /// `TransferOutput::viewing_pubkey` says, so a caller cannot lock the wallet out of
-    /// its own note by supplying the wrong key.
+    /// its own note by supplying the wrong key. Another owner's key MUST be the
+    /// profile's note cipher, or that owner could not open the note.
     fn viewing_pubkey_for(
         &self,
         owner: OwnerPubkey,
         supplied: &ViewingPubkey,
-    ) -> ViewingPubkey {
+    ) -> Result<ViewingPubkey, Error> {
         if owner == self.owner_pubkey() {
-            self.keys.viewing_key.public_key()
-        } else {
-            supplied.clone()
+            return Ok(self.keys.viewing_key.public_key());
         }
+        if supplied.cipher() != self.profile.note_cipher {
+            return Err(Error::WrongRecipientKeyCipher(self.profile.note_cipher));
+        }
+        Ok(supplied.clone())
     }
 
     /// Decrypts a `0x01` value-note element addressed to this wallet's own
@@ -397,12 +476,11 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             req.amount,
         )?;
         let prev_state = self.prev_state(local_epoch);
-        let next_state =
-            ReferencePolicy::advance(prev_state, &tx).map_err(Error::PolicyBlocked)?;
-        let flags = ReferencePolicy::evaluate(&tx, prev_state, next_state)
-            .map_err(Error::PolicyBlocked)?;
-
         let ctx = read_chain_context(chain, local_epoch).await?;
+        let PolicyOutcome {
+            state: next_state,
+            flags,
+        } = self.apply_policy(ctx.policy, &tx, prev_state)?;
         let tag = self.state_tag(ctx.policy.policy_source_hash)?;
 
         let output_note = Note::new(req.token, req.amount, subject, rng);
@@ -412,7 +490,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             &self.keys.spending_key,
             local_epoch,
             new_seq,
-        )
+        )?
         .0;
 
         // `circuits/deposit/src/main.nr` calls `compliance::run(.., amount, 0)`,
@@ -436,7 +514,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
         let compliance = self.compliance_witness(local_epoch, new_salt)?;
 
         // The payload MUST be built before `public` below: `payload_commitment` is a
-        // public input the contract checks against `keccak256(encryptedNotes) mod r`,
+        // public input the contract checks against its scheme's hash of `encryptedNotes`,
         // so it has to be derived from the payload that ships, not the reverse.
         let value_notes = [(
             self.keys.viewing_key.public_key(),
@@ -461,10 +539,15 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
         };
         self.profile
             .public_inputs
-            .require_canonical(&public.ordered())?;
+            .require_canonical(Circuit::Deposit, &public.ordered())?;
 
         let attestation = self
-            .attestation_witness(attestation_source, subject)
+            .attestation_witness(
+                attestation_source,
+                subject,
+                ctx.block,
+                ctx.registry.attestation_root,
+            )
             .await?;
 
         let witness = DepositWitness {
@@ -520,12 +603,11 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
         )?;
 
         let prev_state = self.prev_state(local_epoch);
-        let next_state =
-            ReferencePolicy::advance(prev_state, &tx).map_err(Error::PolicyBlocked)?;
-        let flags = ReferencePolicy::evaluate(&tx, prev_state, next_state)
-            .map_err(Error::PolicyBlocked)?;
-
         let ctx = read_chain_context(chain, local_epoch).await?;
+        let PolicyOutcome {
+            state: next_state,
+            flags,
+        } = self.apply_policy(ctx.policy, &tx, prev_state)?;
         let tag = self.state_tag(ctx.policy.policy_source_hash)?;
 
         let output_notes = [
@@ -533,8 +615,14 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             Note::new(req.token, req.outputs[1].amount, req.outputs[1].owner, rng),
         ];
         let output_viewing_pubkeys = [
-            self.viewing_pubkey_for(req.outputs[0].owner, &req.outputs[0].viewing_pubkey),
-            self.viewing_pubkey_for(req.outputs[1].owner, &req.outputs[1].viewing_pubkey),
+            self.viewing_pubkey_for(
+                req.outputs[0].owner,
+                &req.outputs[0].viewing_pubkey,
+            )?,
+            self.viewing_pubkey_for(
+                req.outputs[1].owner,
+                &req.outputs[1].viewing_pubkey,
+            )?,
         ];
         let commitment_out = [
             output_notes[0].commitment(self.profile.hash)?,
@@ -545,7 +633,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             &self.keys.spending_key,
             local_epoch,
             new_seq,
-        )
+        )?
         .0;
 
         let facts = Facts {
@@ -574,7 +662,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             .nullifier(self.profile.hash, &self.keys.spending_key)?;
 
         // The payload MUST be built before `public` below: `payload_commitment` is a
-        // public input the contract checks against `keccak256(encryptedNotes) mod r`,
+        // public input the contract checks against its scheme's hash of `encryptedNotes`,
         // so it has to be derived from the payload that ships, not the reverse.
         let value_notes = [
             (
@@ -606,7 +694,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
         };
         self.profile
             .public_inputs
-            .require_canonical(&public.ordered())?;
+            .require_canonical(Circuit::Transfer, &public.ordered())?;
 
         let inputs = [
             self.input_note_witness(req.inputs[0])?,
@@ -626,13 +714,28 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
         ];
 
         let subject_attestation = self
-            .attestation_witness(attestation_source, subject)
+            .attestation_witness(
+                attestation_source,
+                subject,
+                ctx.block,
+                ctx.registry.attestation_root,
+            )
             .await?;
         let output_attestations = [
-            self.attestation_witness(attestation_source, req.outputs[0].owner)
-                .await?,
-            self.attestation_witness(attestation_source, req.outputs[1].owner)
-                .await?,
+            self.attestation_witness(
+                attestation_source,
+                req.outputs[0].owner,
+                ctx.block,
+                ctx.registry.attestation_root,
+            )
+            .await?,
+            self.attestation_witness(
+                attestation_source,
+                req.outputs[1].owner,
+                ctx.block,
+                ctx.registry.attestation_root,
+            )
+            .await?,
         ];
 
         let witness = TransferWitness {
@@ -685,12 +788,11 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             req.recipient,
         )?;
         let prev_state = self.prev_state(local_epoch);
-        let next_state =
-            ReferencePolicy::advance(prev_state, &tx).map_err(Error::PolicyBlocked)?;
-        let flags = ReferencePolicy::evaluate(&tx, prev_state, next_state)
-            .map_err(Error::PolicyBlocked)?;
-
         let ctx = read_chain_context(chain, local_epoch).await?;
+        let PolicyOutcome {
+            state: next_state,
+            flags,
+        } = self.apply_policy(ctx.policy, &tx, prev_state)?;
         let tag = self.state_tag(ctx.policy.policy_source_hash)?;
 
         let nullifier = req
@@ -702,7 +804,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             &self.keys.spending_key,
             local_epoch,
             new_seq,
-        )
+        )?
         .0;
 
         // `circuits/withdraw/src/main.nr` calls `compliance::run(.., amount, 0)`,
@@ -726,7 +828,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
         let compliance = self.compliance_witness(local_epoch, new_salt)?;
 
         // The payload MUST be built before `public` below: `payload_commitment` is a
-        // public input the contract checks against `keccak256(encryptedNotes) mod r`,
+        // public input the contract checks against its scheme's hash of `encryptedNotes`,
         // so it has to be derived from the payload that ships, not the reverse. A
         // gated withdraw pays out to a plain address: the funds leave the shielded
         // pool entirely, so there is no output note to address a value-note element to.
@@ -750,7 +852,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
         };
         self.profile
             .public_inputs
-            .require_canonical(&public.ordered())?;
+            .require_canonical(Circuit::Withdraw, &public.ordered())?;
 
         let note_proof = if req.input.note.is_zero() {
             MerklePath::new(vec![])
@@ -758,7 +860,12 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             self.commitments.get_proof(req.input.leaf_index)?
         };
         let attestation = self
-            .attestation_witness(attestation_source, subject)
+            .attestation_witness(
+                attestation_source,
+                subject,
+                ctx.block,
+                ctx.registry.attestation_root,
+            )
             .await?;
 
         let witness = WithdrawWitness {
@@ -806,7 +913,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
         };
         self.profile
             .public_inputs
-            .require_canonical(&public.ordered())?;
+            .require_canonical(Circuit::WithdrawBlocked, &public.ordered())?;
 
         let note_proof = if req.input.note.is_zero() {
             MerklePath::new(vec![])
@@ -861,15 +968,22 @@ mod tests {
         error::{
             ChainError,
             CryptoError,
+            PolicyError,
         },
-        policy::reference::ReferencePolicy,
+        policy::reference::{
+            self,
+            ReferencePolicy,
+        },
         ports::{
             chain::{
                 ChainReader,
                 PolicyPair,
                 RegistrySnapshot,
             },
-            merkle::LeafIndex,
+            merkle::{
+                LeafIndex,
+                TreeCap,
+            },
             prover::{
                 Circuit,
                 Prover,
@@ -902,7 +1016,9 @@ mod tests {
     }
 
     /// Counts reads so the blocked-transfer test can assert that a policy rejection
-    /// costs no chain round trip: `build_*` runs the policy before `read_chain_context`.
+    /// costs only `read_chain_context`, which names the effective policy. `snapshot`
+    /// counts as one read, the one pinned view a remote port serves; the wallet reading
+    /// the epoch, registry and policy separately would count three.
     struct FakeChainReader {
         epoch: Epoch,
         registry: RegistrySnapshot,
@@ -948,6 +1064,16 @@ mod tests {
             async move { Ok(policy) }
         }
 
+        async fn snapshot(&self) -> Result<ChainSnapshot, ChainError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(ChainSnapshot {
+                block: None,
+                epoch: self.epoch,
+                registry: self.registry,
+                policy: self.policy,
+            })
+        }
+
         async fn is_nullifier_spent(
             &self,
             _nullifier: Bytes32,
@@ -963,6 +1089,7 @@ mod tests {
         fn current_attestation(
             &self,
             owner_pubkey: OwnerPubkey,
+            _at: Option<BlockPin>,
         ) -> impl Future<Output = Result<Option<AttestationRecord>, ChainError>> + Send
         {
             let record = self.0.get(&owner_key(owner_pubkey)).cloned();
@@ -982,6 +1109,10 @@ mod tests {
     }
 
     impl AuditEncryptor for FakeAuditEncryptor {
+        fn cipher(&self) -> crate::crypto::encryption::AuditCipher {
+            self.pubkey.cipher()
+        }
+
         fn committee_version(&self) -> u64 {
             self.version
         }
@@ -1047,11 +1178,15 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
-        let commitments = CommitmentTestTree::new(SCHEME);
-        let attestations = AttestationTestTree::new(SCHEME);
+        let commitments = CommitmentTestTree::new(SCHEME, TreeCap::CircuitDepthV1);
+        let attestations = AttestationTestTree::new(SCHEME, TreeCap::CircuitDepthV1);
         let alice_sk = SpendingKey::random(&mut rand::rng());
-        let alice = alice_sk.derive_owner_pubkey(SCHEME);
-        let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
+        let alice = alice_sk
+            .derive_owner_pubkey(SCHEME)
+            .expect("a canonical key");
+        let bob = SpendingKey::random(&mut rand::rng())
+            .derive_owner_pubkey(SCHEME)
+            .expect("a canonical key");
         let attester = Address::from([0xaa; 20]);
 
         let mut revocations = RevocationTree::new(SCHEME);
@@ -1100,7 +1235,12 @@ mod tests {
                 viewing_key: ViewingKey::random(PROFILE.note_cipher, &mut rand::rng()),
             },
             PROFILE,
-        );
+            crate::policy::KnownPolicies::new([(
+                small_bytes32(7),
+                crate::policy::PolicyVersion::V1,
+            )]),
+        )
+        .expect("keys and trees fit the profile");
 
         Fixture {
             wallet,
@@ -1113,11 +1253,149 @@ mod tests {
         }
     }
 
+    fn keys(spending_key: SpendingKey) -> WalletKeys {
+        WalletKeys {
+            spending_key,
+            compliance_viewing_key: ComplianceViewingKey::random(
+                PROFILE.note_cipher,
+                &mut rand::rng(),
+            ),
+            viewing_key: ViewingKey::random(PROFILE.note_cipher, &mut rand::rng()),
+        }
+    }
+
+    fn new_wallet(
+        commitments: CommitmentTestTree,
+        attestations: AttestationTestTree,
+        keys: WalletKeys,
+    ) -> Result<Wallet<CommitmentTestTree, AttestationTestTree>, Error> {
+        Wallet::new(
+            commitments,
+            attestations,
+            keys,
+            PROFILE,
+            crate::policy::KnownPolicies::new([]),
+        )
+    }
+
+    #[test]
+    fn new_refuses_a_tree_that_hashes_with_another_scheme() {
+        let keccak = crate::hash::HashScheme::KeccakPqspV1;
+        let trees = [
+            (
+                CommitmentTestTree::new(keccak, TreeCap::CircuitDepthV1),
+                AttestationTestTree::new(SCHEME, TreeCap::CircuitDepthV1),
+            ),
+            (
+                CommitmentTestTree::new(SCHEME, TreeCap::CircuitDepthV1),
+                AttestationTestTree::new(keccak, TreeCap::CircuitDepthV1),
+            ),
+        ];
+        for (commitments, attestations) in trees {
+            let err = new_wallet(
+                commitments,
+                attestations,
+                keys(SpendingKey::random(&mut rand::rng())),
+            )
+            .err()
+            .expect("a Keccak tree under a Poseidon profile");
+            assert!(
+                matches!(
+                    err,
+                    Error::WrongTreeScheme { tree, profile }
+                        if tree == keccak && profile == SCHEME
+                ),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_refuses_viewing_keys_of_another_cipher() {
+        let xwing = crate::crypto::encryption::NoteCipher::SealringXWingV1;
+        let mut wrong_viewing = keys(SpendingKey::random(&mut rand::rng()));
+        wrong_viewing.viewing_key = ViewingKey::random(xwing, &mut rand::rng());
+        let mut wrong_compliance = keys(SpendingKey::random(&mut rand::rng()));
+        wrong_compliance.compliance_viewing_key =
+            ComplianceViewingKey::random(xwing, &mut rand::rng());
+        for keys in [wrong_viewing, wrong_compliance] {
+            let err = new_wallet(
+                CommitmentTestTree::new(SCHEME, TreeCap::CircuitDepthV1),
+                AttestationTestTree::new(SCHEME, TreeCap::CircuitDepthV1),
+                keys,
+            )
+            .err()
+            .expect("an X-Wing key under a secp256k1 profile");
+            assert!(
+                matches!(err, Error::WrongKeyCipher(cipher) if cipher == PROFILE.note_cipher),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// Under the X-Wing profile, a note sealed to a secp256k1 recipient key lands on
+    /// chain but its recipient cannot open it.
+    #[test]
+    fn a_recipient_key_of_another_cipher_is_refused() {
+        let pq = crate::profile::Profile::BINIUS64_KECCAK_V1;
+        let wallet = Wallet::new(
+            CommitmentTestTree::new(pq.hash, TreeCap::CircuitDepthV1),
+            AttestationTestTree::new(pq.hash, TreeCap::CircuitDepthV1),
+            WalletKeys {
+                spending_key: SpendingKey::random(&mut rand::rng()),
+                compliance_viewing_key: ComplianceViewingKey::random(
+                    pq.note_cipher,
+                    &mut rand::rng(),
+                ),
+                viewing_key: ViewingKey::random(pq.note_cipher, &mut rand::rng()),
+            },
+            pq,
+            crate::policy::KnownPolicies::new([]),
+        )
+        .expect("keys and trees fit the profile");
+        let other = OwnerPubkey::from_bytes32(Bytes32::from([0x42; 32]));
+        let k256 = ViewingKey::random(PROFILE.note_cipher, &mut rand::rng()).public_key();
+        let xwing = ViewingKey::random(pq.note_cipher, &mut rand::rng()).public_key();
+
+        let err = wallet
+            .viewing_pubkey_for(other, &k256)
+            .expect_err("a secp256k1 recipient under X-Wing");
+        assert!(
+            matches!(err, Error::WrongRecipientKeyCipher(cipher) if cipher == pq.note_cipher),
+            "{err:?}"
+        );
+        assert!(wallet.viewing_pubkey_for(other, &xwing).is_ok());
+        // The wallet's own outputs use its own key, whatever the caller supplied.
+        assert!(
+            wallet
+                .viewing_pubkey_for(wallet.owner_pubkey(), &k256)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn new_refuses_a_spending_key_outside_the_profile_scheme() {
+        let above_modulus =
+            SpendingKey::from_bytes(crate::hash::HashScheme::KeccakPqspV1, [0xff; 32])
+                .expect("any key under Keccak");
+        let err = new_wallet(
+            CommitmentTestTree::new(SCHEME, TreeCap::CircuitDepthV1),
+            AttestationTestTree::new(SCHEME, TreeCap::CircuitDepthV1),
+            keys(above_modulus),
+        )
+        .err()
+        .expect("a key above the modulus under a Poseidon profile");
+        assert!(
+            matches!(err, Error::Crypto(CryptoError::MalformedKey)),
+            "{err:?}"
+        );
+    }
+
     #[tokio::test]
     async fn three_transfers_in_one_epoch_accumulate_the_running_total() {
         let mut fx = fixture();
         let alice = fx.wallet.owner_pubkey();
-        let prover = MockProver;
+        let prover = MockProver(PROFILE.proof_system);
 
         let note = Note::new(fx.token, 10_000, alice, &mut rand::rng());
         let leaf_index = fx
@@ -1273,13 +1551,195 @@ mod tests {
             .expect_err("an overflowing accumulator must block");
 
         assert!(matches!(err, Error::PolicyBlocked(_)));
-        // No `ProofRequest` exists to prove, and the rejection cost no round trip:
-        // the policy runs before `read_chain_context`.
-        assert_eq!(fx.chain.reads.load(Ordering::SeqCst), 0);
+        // No `ProofRequest` exists to prove. The effective policy picks the rules, so the
+        // rejection costs `read_chain_context`, one snapshot at one block, and nothing
+        // more.
+        assert_eq!(fx.chain.reads.load(Ordering::SeqCst), 1);
         // A blocked attempt must leave the chain resumable, so nothing advances.
         assert_eq!(fx.wallet.current_state(), before);
         assert_eq!(fx.wallet.current_note_leaf, before_leaf);
         assert_eq!(fx.wallet.commitments.size(), before_size);
+    }
+
+    /// A transfer of `amount` from one fresh note of Alice's to Bob, under whichever
+    /// policy `fx.chain` names.
+    async fn transfer(fx: &mut Fixture, amount: u64) -> Result<BuiltTransfer, Error> {
+        let alice = fx.wallet.owner_pubkey();
+        let note = Note::new(fx.token, amount, alice, &mut rand::rng());
+        let leaf_index = fx
+            .wallet
+            .observe_commitment(note.commitment(SCHEME).unwrap())
+            .unwrap();
+        let output = |owner, amount| TransferOutput {
+            owner,
+            amount,
+            viewing_pubkey: ViewingKey::random(PROFILE.note_cipher, &mut rand::rng())
+                .public_key(),
+        };
+        let req = TransferRequest {
+            token: fx.token,
+            inputs: [
+                OwnedNote { note, leaf_index },
+                OwnedNote {
+                    note: Note::zero(fx.token, alice, &mut rand::rng()),
+                    leaf_index: LeafIndex(0),
+                },
+            ],
+            outputs: [output(fx.bob, amount), output(alice, 0)],
+        };
+        fx.wallet
+            .build_transfer(
+                &fx.chain,
+                &fx.clock,
+                &fx.audit,
+                &fx.attestation_source,
+                req,
+                &mut rand::rng(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn the_wallet_proves_under_the_version_the_effective_policy_names() {
+        let over = reference::SINGLE_TX_THRESHOLD + 1;
+        let v2 = small_bytes32(8);
+
+        // v1 flags the payment and lets it through.
+        let mut fx = fixture();
+        let before = fx.wallet.current_state();
+        transfer(&mut fx, over).await.expect("v1 only flags it");
+
+        // Once the pool names v2, the same payment is the v2 rule's hard block, and the
+        // wallet's chain does not move.
+        let mut fx = fixture();
+        fx.wallet.know_policy(v2, PolicyVersion::V2);
+        fx.chain.policy.policy_source_hash = v2;
+        let err = transfer(&mut fx, over).await.expect_err("v2 blocks it");
+        assert!(matches!(err, Error::PolicyBlocked(PolicyError::Blocked)));
+        assert_eq!(fx.wallet.current_state(), before);
+        transfer(&mut fx, reference::SINGLE_TX_THRESHOLD)
+            .await
+            .expect("v2 lets the threshold through");
+    }
+
+    #[tokio::test]
+    async fn the_wallet_refuses_a_policy_it_does_not_know() {
+        let mut fx = fixture();
+        fx.chain.policy.policy_source_hash = small_bytes32(9);
+        let err = transfer(&mut fx, 1).await.expect_err("an unknown policy");
+        assert!(matches!(err, Error::UnknownPolicy(h) if h == small_bytes32(9)));
+    }
+
+    async fn deposit(fx: &mut Fixture, amount: u64) -> Result<BuiltDeposit, Error> {
+        fx.wallet
+            .build_deposit(
+                &fx.chain,
+                &fx.clock,
+                &fx.audit,
+                &fx.attestation_source,
+                DepositRequest {
+                    token: fx.token,
+                    amount,
+                },
+                &mut rand::rng(),
+            )
+            .await
+    }
+
+    /// A gated withdraw of `amount` from one fresh note of Alice's.
+    async fn withdraw(fx: &mut Fixture, amount: u64) -> Result<BuiltWithdraw, Error> {
+        let alice = fx.wallet.owner_pubkey();
+        let note = Note::new(fx.token, amount, alice, &mut rand::rng());
+        let leaf_index = fx
+            .wallet
+            .observe_commitment(note.commitment(SCHEME).unwrap())
+            .unwrap();
+        fx.wallet
+            .build_withdraw(
+                &fx.chain,
+                &fx.clock,
+                &fx.audit,
+                &fx.attestation_source,
+                WithdrawRequest {
+                    input: OwnedNote { note, leaf_index },
+                    token: fx.token,
+                    amount,
+                    recipient: Address::from([0x22; 20]),
+                },
+                &mut rand::rng(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn deposit_and_withdraw_refuse_a_policy_the_wallet_does_not_know() {
+        let unknown = small_bytes32(9);
+        let mut fx = fixture();
+        fx.chain.policy.policy_source_hash = unknown;
+        let err = deposit(&mut fx, 1).await.expect_err("an unknown policy");
+        assert!(matches!(err, Error::UnknownPolicy(h) if h == unknown));
+        let err = withdraw(&mut fx, 1).await.expect_err("an unknown policy");
+        assert!(matches!(err, Error::UnknownPolicy(h) if h == unknown));
+        assert_eq!(fx.wallet.current_state(), None);
+    }
+
+    /// `advance` traps on a slot overflow under either version, as Noir's `+` on `u64`
+    /// does, and the wallet reports which slot rather than building a witness.
+    #[tokio::test]
+    async fn an_overflowing_slot_blocks_under_either_policy_version() {
+        let v2 = small_bytes32(8);
+        for version in [PolicyVersion::V1, PolicyVersion::V2] {
+            let mut fx = fixture();
+            if version == PolicyVersion::V2 {
+                fx.wallet.know_policy(v2, version);
+                fx.chain.policy.policy_source_hash = v2;
+            }
+            let alice = fx.wallet.owner_pubkey();
+            let leaf = fx.wallet.observe_commitment(small_bytes32(1)).unwrap();
+            fx.wallet.current_note = Some(ComplianceNote::<ReferencePolicy> {
+                owner_pubkey: alice,
+                epoch: Epoch(100),
+                seq: Seq(0),
+                salt: Bytes32::from([0u8; 32]),
+                flags: Flags::NONE,
+                state: [u64::MAX],
+                facts: Facts {
+                    counterparty: [*crate::NO_COUNTERPARTY; 2],
+                    amount_out: [0, 0],
+                    exit: *crate::NO_EXIT,
+                },
+            });
+            fx.wallet.current_note_leaf = Some(leaf);
+
+            let err = transfer(&mut fx, 1).await.expect_err("the slot overflows");
+            assert!(
+                matches!(err, Error::PolicyBlocked(PolicyError::SlotOverflow(0))),
+                "{version:?}: {err:?}"
+            );
+            assert_eq!(fx.wallet.current_state(), Some([u64::MAX]));
+        }
+    }
+
+    /// A local attestation tree that moved past the snapshot gives a path to another
+    /// root, which the build refuses before it proves.
+    #[tokio::test]
+    async fn a_build_refuses_an_attestation_path_off_the_snapshot_root() {
+        let mut fx = fixture();
+        let snapshot = fx.chain.registry.attestation_root;
+        fx.wallet
+            .observe_attestation(small_bytes32(0x33))
+            .expect("tree has room");
+        let err = deposit(&mut fx, 1)
+            .await
+            .expect_err("a path off the snapshot");
+        assert!(
+            matches!(
+                err,
+                Error::AttestationRootMismatch { path, snapshot: s }
+                    if s == snapshot && path != snapshot
+            ),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1309,5 +1769,40 @@ mod tests {
         // Keeps the blocked-transfer test's `reads == 0` honest: a build that gets
         // past the policy does read the chain, so the counter is live.
         assert!(fx.chain.reads.load(Ordering::SeqCst) > 0);
+    }
+
+    #[tokio::test]
+    async fn a_build_refuses_an_audit_key_of_another_cipher() {
+        use crate::crypto::encryption::AuditCipher;
+
+        let mut fx = fixture();
+        let other = match PROFILE.audit_cipher {
+            AuditCipher::SealringK256V1 => AuditCipher::SealringXWingV1,
+            AuditCipher::SealringXWingV1 => AuditCipher::SealringK256V1,
+        };
+        let audit = FakeAuditEncryptor {
+            pubkey: AuditViewingKey::random(other, &mut rand::rng()).public_key(),
+            version: 1,
+        };
+
+        let refused = fx
+            .wallet
+            .build_deposit(
+                &fx.chain,
+                &fx.clock,
+                &audit,
+                &fx.attestation_source,
+                DepositRequest {
+                    token: fx.token,
+                    amount: 500,
+                },
+                &mut rand::rng(),
+            )
+            .await;
+
+        assert!(
+            matches!(refused, Err(Error::WrongAuditCipher(cipher)) if cipher == PROFILE.audit_cipher)
+        );
+        assert_eq!(fx.wallet.current_state(), None);
     }
 }

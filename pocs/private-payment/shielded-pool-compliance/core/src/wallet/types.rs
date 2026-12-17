@@ -24,7 +24,14 @@ use crate::{
     },
     error::CryptoError,
     hash::HashScheme,
-    policy::reference::ReferencePolicy,
+    policy::{
+        Policy,
+        PolicyVersion,
+        reference::{
+            ReferencePolicy,
+            UpgradePolicy,
+        },
+    },
     ports::{
         merkle::LeafIndex,
         prover::ProofRequest,
@@ -52,7 +59,8 @@ pub struct WalletKeys {
 }
 
 impl WalletKeys {
-    pub fn owner_pubkey(&self, scheme: HashScheme) -> OwnerPubkey {
+    /// `MalformedKey` when the spending key is not a word of `scheme`.
+    pub fn owner_pubkey(&self, scheme: HashScheme) -> Result<OwnerPubkey, CryptoError> {
         self.spending_key.derive_owner_pubkey(scheme)
     }
 }
@@ -193,6 +201,24 @@ pub struct CompliancePlaintext {
 
 const ENCODED_LEN: usize = 32 + 8 + 8 + 32 + 8 + 8 + 32 + 32 + 8 + 8 + 32;
 
+// `PayloadFormat::V1`'s compliance elements carry one policy slot, the `state(8)` field
+// above, and every policy version must fit it: a policy with `K != 1` needs a new
+// format, so it fails to compile here rather than lose slots on the wire. The walk
+// visits every `PolicyVersion` through an exhaustive match, so a new version does not
+// compile until its arm names its policy and the version after it. `encode`
+// destructures `[total]` for the same reason on the state's type.
+const _: () = {
+    let mut version = Some(PolicyVersion::V1);
+    while let Some(current) = version {
+        let (k, next) = match current {
+            PolicyVersion::V1 => (ReferencePolicy::K, Some(PolicyVersion::V2)),
+            PolicyVersion::V2 => (UpgradePolicy::K, None),
+        };
+        assert!(k == 1, "PayloadFormat::V1 encodes exactly one policy slot");
+        version = next;
+    }
+};
+
 impl CompliancePlaintext {
     pub fn from_note(note: &ComplianceNote<ReferencePolicy>) -> Self {
         Self {
@@ -213,7 +239,8 @@ impl CompliancePlaintext {
         out.extend_from_slice(&self.seq.0.to_be_bytes());
         out.extend_from_slice(self.salt.as_ref());
         out.extend_from_slice(&self.flags.as_u64().to_be_bytes());
-        out.extend_from_slice(&self.state[0].to_be_bytes());
+        let [total] = self.state;
+        out.extend_from_slice(&total.to_be_bytes());
         out.extend_from_slice(self.facts.counterparty[0].as_ref());
         out.extend_from_slice(self.facts.counterparty[1].as_ref());
         out.extend_from_slice(&self.facts.amount_out[0].to_be_bytes());
@@ -332,7 +359,9 @@ mod tests {
     const SCHEME: HashScheme = HashScheme::PoseidonBn254V1;
 
     fn sample_note() -> ComplianceNote<ReferencePolicy> {
-        let owner = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
+        let owner = SpendingKey::random(&mut rand::rng())
+            .derive_owner_pubkey(SCHEME)
+            .expect("a canonical key");
         ComplianceNote::<ReferencePolicy> {
             owner_pubkey: owner,
             epoch: Epoch(42),
@@ -387,7 +416,9 @@ mod tests {
 
     #[test]
     fn value_note_plaintext_round_trips_through_encode_decode() {
-        let owner = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
+        let owner = SpendingKey::random(&mut rand::rng())
+            .derive_owner_pubkey(SCHEME)
+            .expect("a canonical key");
         let note = Note::with_salt(
             Address::from([7u8; 20]),
             42_000,

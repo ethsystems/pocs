@@ -2,13 +2,12 @@
 pragma solidity ^0.8.20;
 
 import {Test} from "forge-std/src/Test.sol";
+import {SchemeProfile} from "./SchemeProfile.sol";
 import {ShieldedPool} from "../src/ShieldedPool.sol";
-import {PublicInputs} from "../src/PublicInputs.sol";
 import {AttestationRegistry} from "../src/AttestationRegistry.sol";
 import {ReentrantToken} from "../src/mocks/ReentrantToken.sol";
 import {MockCompositeVerifier} from "../src/mocks/MockCompositeVerifier.sol";
 import {MockUltraVerifier} from "../src/mocks/MockUltraVerifier.sol";
-import {LeanIMT, LeanIMTData} from "@zk-kit/packages/lean-imt/contracts/LeanIMT.sol";
 
 /// @notice `ReentrantToken` re-enters the pool from inside the outer call's
 ///         token transfer. Since every entry point inserts its commitments
@@ -16,9 +15,7 @@ import {LeanIMT, LeanIMTData} from "@zk-kit/packages/lean-imt/contracts/LeanIMT.
 ///         9), and every entry point is `nonReentrant`, the nested call MUST
 ///         fail and the outer call's leaves MUST be exactly the ones the
 ///         outer proof committed to, in the outer's own order.
-contract ReentrancyTest is Test {
-    using LeanIMT for LeanIMTData;
-
+contract ReentrancyTest is Test, SchemeProfile {
     ShieldedPool public pool;
     AttestationRegistry public registry;
     ReentrantToken public token;
@@ -36,15 +33,13 @@ contract ReentrancyTest is Test {
 
     bytes32 public initialPolicySourceHash = bytes32(uint256(0xABCDEF));
 
-    LeanIMTData private _scratchTree;
-
     function setUp() public {
         vm.warp(1000 * EPOCH_SECONDS);
 
         token = new ReentrantToken("Reentrant Token", "RT");
-        registry = new AttestationRegistry(EPOCH_SECONDS, 7, 1, address(this), address(this), 2);
-        verifier = new MockCompositeVerifier();
-        ungatedVerifier = new MockUltraVerifier();
+        registry = new AttestationRegistry(EPOCH_SECONDS, 7, 1, address(this), address(this), 2, scheme, treeCap);
+        verifier = new MockCompositeVerifier(proofSystem);
+        ungatedVerifier = new MockUltraVerifier(proofSystem);
 
         pool = new ShieldedPool(
             ShieldedPool.ConstructorParams({
@@ -64,7 +59,11 @@ contract ReentrancyTest is Test {
                 timelockController: timelockController,
                 guardian: guardian,
                 curator: curator,
-                committee: committee
+                committee: committee,
+                hashScheme: scheme,
+                publicInputEncoding: encoding,
+                proofSystem: proofSystem,
+                deploymentProfile: profile
             })
         );
 
@@ -95,7 +94,7 @@ contract ReentrancyTest is Test {
             payloadCommitment: bytes32(0),
             encryptedNotes: ""
         });
-        p.payloadCommitment = bytes32(uint256(keccak256(p.encryptedNotes)) % PublicInputs.BN254_MODULUS);
+        p.payloadCommitment = _payloadCommitment(p.encryptedNotes);
         return p;
     }
 
@@ -142,9 +141,9 @@ contract ReentrancyTest is Test {
 
         // Exactly the outer call's two leaves, in the outer's own order.
         assertEq(pool.getCommitmentCount(), 2);
-        _scratchTree.insert(uint256(commitment));
-        _scratchTree.insert(uint256(complianceOut));
-        assertEq(pool.commitmentRoot(), bytes32(_scratchTree.root()));
+        _scratchInsert(uint256(commitment));
+        _scratchInsert(uint256(complianceOut));
+        assertEq(pool.commitmentRoot(), _scratchRoot());
 
         // The nested deposit's own nullifier never got marked.
         assertFalse(pool.nullifiers(nestedVelocity));

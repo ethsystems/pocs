@@ -17,12 +17,17 @@ use crate::{
     crypto::encryption::{
         self,
         AuditCipher,
+        Kem,
         NoteCipher,
         PublicKey,
         SecretKey,
     },
     error::CryptoError,
-    hash::HashScheme,
+    hash::{
+        HashScheme,
+        keccak_tagged,
+        tags,
+    },
     poseidon::poseidon1,
     types::Bytes32,
 };
@@ -47,8 +52,21 @@ impl SpendingKey {
         Self(bytes)
     }
 
+    /// Refuses a key at or above the BN254 modulus with `MalformedKey`, which never
+    /// carries the key bytes.
     pub fn from_canonical_bytes(bytes: [u8; 32]) -> Result<Self, CryptoError> {
-        Fr::try_from(Bytes32::from(bytes))?;
+        Fr::try_from(Bytes32::from(bytes)).map_err(|_| CryptoError::MalformedKey)?;
+        Ok(Self(bytes))
+    }
+
+    /// Accepts exactly the keys `scheme` accepts: under `KeccakPqspV1` all 2^256
+    /// values (shielded-pool-pq SPEC "Changes from SPC"). A `PoseidonBn254V1`
+    /// derivation refuses a key at or above the BN254 modulus with `MalformedKey`.
+    /// The error never carries the key bytes.
+    pub fn from_bytes(scheme: HashScheme, bytes: [u8; 32]) -> Result<Self, CryptoError> {
+        scheme
+            .check_word(Bytes32::from(bytes))
+            .map_err(|_| CryptoError::MalformedKey)?;
         Ok(Self(bytes))
     }
 
@@ -56,16 +74,26 @@ impl SpendingKey {
         self.0
     }
 
-    pub(crate) fn field(&self) -> Fr {
-        Fr::try_from(Bytes32::from(self.0))
-            .expect("constructed only from canonical bytes")
+    /// Only the `PoseidonBn254V1` arms call this. A key from `from_bytes` under
+    /// `KeccakPqspV1` may sit at or above the modulus, and is then `MalformedKey`
+    /// here rather than reduced.
+    pub(crate) fn field(&self) -> Result<Fr, CryptoError> {
+        Fr::try_from(Bytes32::from(self.0)).map_err(|_| CryptoError::MalformedKey)
     }
 
-    /// SPEC "Compliance note": `owner_pubkey = Poseidon1(spending_key)`.
-    pub fn derive_owner_pubkey(&self, scheme: HashScheme) -> OwnerPubkey {
+    /// SPEC "Compliance note": `owner_pubkey = Poseidon1(spending_key)`; under
+    /// `KeccakPqspV1`, `K(TAG_PK ‖ spending_key)`. `MalformedKey` when the key is not
+    /// a word of `scheme`.
+    pub fn derive_owner_pubkey(
+        &self,
+        scheme: HashScheme,
+    ) -> Result<OwnerPubkey, CryptoError> {
         match scheme {
             HashScheme::PoseidonBn254V1 => {
-                OwnerPubkey(Bytes32::from(poseidon1(self.field())))
+                Ok(OwnerPubkey(Bytes32::from(poseidon1(self.field()?))))
+            }
+            HashScheme::KeccakPqspV1 => {
+                Ok(OwnerPubkey(keccak_tagged(&tags::PK, &[&self.0])))
             }
         }
     }
@@ -109,7 +137,8 @@ macro_rules! ecies_keypair {
                 Self(SecretKey::generate(cipher.into(), rng))
             }
 
-            /// Under `SealringK256V1`, a 32-byte big-endian secp256k1 scalar.
+            /// Under `SealringK256V1`, a 32-byte big-endian secp256k1 scalar; under
+            /// `SealringXWingV1`, the 32-byte X-Wing seed.
             pub fn from_bytes(
                 cipher: $cipher,
                 bytes: &[u8],
@@ -119,6 +148,10 @@ macro_rules! ecies_keypair {
 
             pub fn public_key(&self) -> $public {
                 $public(self.0.public_key())
+            }
+
+            pub(crate) fn kem(&self) -> Kem {
+                self.0.kem()
             }
 
             pub fn decrypt(
@@ -142,7 +175,8 @@ macro_rules! ecies_keypair {
         }
 
         impl $public {
-            /// Under `SealringK256V1`, a SEC1 point, compressed or not.
+            /// Under `SealringK256V1`, a SEC1 point, compressed or not; under
+            /// `SealringXWingV1`, the 1216-byte draft-11 encoding.
             pub fn from_bytes(
                 cipher: $cipher,
                 bytes: &[u8],
@@ -150,9 +184,15 @@ macro_rules! ecies_keypair {
                 PublicKey::from_bytes(cipher.into(), bytes).map(Self)
             }
 
-            /// Under `SealringK256V1`, the compressed SEC1 point.
+            /// Under `SealringK256V1`, the compressed SEC1 point; under
+            /// `SealringXWingV1`, the draft-11 encoding.
             pub fn to_bytes(&self) -> Vec<u8> {
                 self.0.to_bytes()
+            }
+
+            /// The cipher this key encrypts under.
+            pub fn cipher(&self) -> $cipher {
+                self.0.kem().into()
             }
 
             pub fn encrypt(
@@ -210,8 +250,8 @@ mod tests {
     fn spending_key_derivation_is_deterministic() {
         let sk = SpendingKey::random(&mut rand::rng());
         assert_eq!(
-            sk.derive_owner_pubkey(SCHEME),
-            sk.derive_owner_pubkey(SCHEME)
+            sk.derive_owner_pubkey(SCHEME).expect("a canonical key"),
+            sk.derive_owner_pubkey(SCHEME).expect("a canonical key")
         );
     }
 
@@ -219,7 +259,10 @@ mod tests {
     fn distinct_spending_keys_derive_distinct_pubkeys() {
         let a = SpendingKey::random(&mut rand::rng());
         let b = SpendingKey::random(&mut rand::rng());
-        assert_ne!(a.derive_owner_pubkey(SCHEME), b.derive_owner_pubkey(SCHEME));
+        assert_ne!(
+            a.derive_owner_pubkey(SCHEME).expect("a canonical key"),
+            b.derive_owner_pubkey(SCHEME).expect("a canonical key")
+        );
     }
 
     #[test]
@@ -247,6 +290,86 @@ mod tests {
             ComplianceViewingKey::random(NoteCipher::SealringK256V1, &mut rand::rng());
         let avk = AuditViewingKey::random(AuditCipher::SealringK256V1, &mut rand::rng());
         assert_ne!(cvk.public_key().to_bytes(), avk.public_key().to_bytes());
+    }
+
+    /// Both channels of the PQ profile seal and open under X-Wing.
+    #[test]
+    fn xwing_viewing_and_audit_keys_round_trip() {
+        let vk = ViewingKey::random(NoteCipher::SealringXWingV1, &mut rand::rng());
+        let pk = ViewingPubkey::from_bytes(
+            NoteCipher::SealringXWingV1,
+            &vk.public_key().to_bytes(),
+        )
+        .expect("draft-11 encoding");
+        let opened = vk
+            .decrypt(&pk.encrypt(b"note", b"\x01", &mut rand::rng()), b"\x01")
+            .expect("own key opens");
+        assert_eq!(opened, b"note");
+
+        let avk = AuditViewingKey::random(AuditCipher::SealringXWingV1, &mut rand::rng());
+        let sealed = avk.public_key().encrypt(b"cn", b"\x03", &mut rand::rng());
+        assert_eq!(avk.decrypt(&sealed, b"\x03").expect("own key opens"), b"cn");
+        assert!(vk.decrypt(&sealed, b"\x03").is_err());
+    }
+
+    /// shielded-pool-pq SPEC "Hashes": `owner_pubkey = K(TAG_PK ‖ spending_key)`, and a
+    /// key above the BN254 modulus is valid there.
+    #[test]
+    fn keccak_owner_pubkey_is_the_tagged_keccak_of_the_key() {
+        let bytes = [0xff; 32];
+        assert!(matches!(
+            SpendingKey::from_canonical_bytes(bytes),
+            Err(CryptoError::MalformedKey)
+        ));
+        let sk = SpendingKey::from_bytes(HashScheme::KeccakPqspV1, bytes)
+            .expect("any 32 bytes under Keccak");
+        assert_eq!(
+            sk.derive_owner_pubkey(HashScheme::KeccakPqspV1)
+                .expect("any key under Keccak")
+                .as_bytes32(),
+            crate::hash::spec_keccak(&[&tags::PK, &bytes], 64)
+        );
+    }
+
+    /// A key at or above the BN254 modulus is valid under Keccak only. Every
+    /// `PoseidonBn254V1` derivation refuses it with `MalformedKey`.
+    #[test]
+    fn poseidon_derivations_refuse_a_key_above_the_modulus() {
+        use crate::{
+            domain::{
+                compliance_note::VelocityNullifier,
+                note::Note,
+            },
+            types::{
+                Address,
+                Epoch,
+                Seq,
+            },
+        };
+
+        let bytes = [0xff; 32];
+        assert!(matches!(
+            SpendingKey::from_bytes(SCHEME, bytes),
+            Err(CryptoError::MalformedKey)
+        ));
+        let sk = SpendingKey::from_bytes(HashScheme::KeccakPqspV1, bytes)
+            .expect("any key under Keccak");
+        assert!(matches!(
+            sk.derive_owner_pubkey(SCHEME),
+            Err(CryptoError::MalformedKey)
+        ));
+        assert!(matches!(
+            VelocityNullifier::derive(SCHEME, &sk, Epoch(1), Seq(0)),
+            Err(CryptoError::MalformedKey)
+        ));
+        let owner = SpendingKey::random(&mut rand::rng())
+            .derive_owner_pubkey(SCHEME)
+            .expect("a canonical key");
+        let note = Note::new(Address::from([0x11; 20]), 1, owner, &mut rand::rng());
+        assert!(matches!(
+            note.nullifier(SCHEME, &sk),
+            Err(CryptoError::MalformedKey)
+        ));
     }
 
     #[test]

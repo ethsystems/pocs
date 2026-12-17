@@ -2,15 +2,15 @@
 pragma solidity ^0.8.20;
 
 import {Test} from "forge-std/src/Test.sol";
+import {SchemeProfile} from "./SchemeProfile.sol";
 import {ShieldedPool} from "../src/ShieldedPool.sol";
-import {PublicInputs} from "../src/PublicInputs.sol";
 import {AttestationRegistry} from "../src/AttestationRegistry.sol";
 import {MockERC20} from "../src/mocks/MockERC20.sol";
 import {MockCompositeVerifier} from "../src/mocks/MockCompositeVerifier.sol";
 import {MockUltraVerifier} from "../src/mocks/MockUltraVerifier.sol";
 import {IAccessControl} from "@openzeppelin-contracts/access/IAccessControl.sol";
 
-contract PauseTest is Test {
+contract PauseTest is Test, SchemeProfile {
     ShieldedPool public pool;
     AttestationRegistry public registry;
     MockERC20 public token;
@@ -37,9 +37,9 @@ contract PauseTest is Test {
         vm.warp(1000 * EPOCH_SECONDS);
 
         token = new MockERC20("Test Token", "TT", 6);
-        registry = new AttestationRegistry(EPOCH_SECONDS, 7, 1, address(this), address(this), 2);
-        verifier = new MockCompositeVerifier();
-        ungatedVerifier = new MockUltraVerifier();
+        registry = new AttestationRegistry(EPOCH_SECONDS, 7, 1, address(this), address(this), 2, scheme, treeCap);
+        verifier = new MockCompositeVerifier(proofSystem);
+        ungatedVerifier = new MockUltraVerifier(proofSystem);
 
         pool = new ShieldedPool(
             ShieldedPool.ConstructorParams({
@@ -59,7 +59,11 @@ contract PauseTest is Test {
                 timelockController: timelockController,
                 guardian: guardian,
                 curator: curator,
-                committee: committee
+                committee: committee,
+                hashScheme: scheme,
+                publicInputEncoding: encoding,
+                proofSystem: proofSystem,
+                deploymentProfile: profile
             })
         );
 
@@ -86,7 +90,7 @@ contract PauseTest is Test {
             payloadCommitment: bytes32(0),
             encryptedNotes: ""
         });
-        p.payloadCommitment = bytes32(uint256(keccak256(p.encryptedNotes)) % PublicInputs.BN254_MODULUS);
+        p.payloadCommitment = _payloadCommitment(p.encryptedNotes);
         return p;
     }
 

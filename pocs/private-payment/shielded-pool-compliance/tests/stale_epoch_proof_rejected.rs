@@ -19,8 +19,8 @@ const DEPOSIT: u64 = 3_000_000_000;
 async fn a_proof_from_the_previous_epoch_is_refused() {
     let issue_epoch = base_epoch();
     let stage = Stage::open(issue_epoch).await;
-    let mut alice = TestWallet::new();
-    let bob = TestWallet::new();
+    let mut alice = TestWallet::new(&stage.ctx);
+    let bob = TestWallet::new(&stage.ctx);
     enroll(&stage, &[&alice, &bob]).await;
     mint_and_approve(&stage.harness, &stage.deployment, DEPLOYER, DEPOSIT).await;
 

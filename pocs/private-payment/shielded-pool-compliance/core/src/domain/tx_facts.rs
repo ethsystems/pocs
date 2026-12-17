@@ -144,7 +144,7 @@ mod tests {
             bytes
         })
         .expect("small seed values are canonical");
-        sk.derive_owner_pubkey(SCHEME)
+        sk.derive_owner_pubkey(SCHEME).expect("a canonical key")
     }
 
     #[test]

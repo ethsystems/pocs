@@ -116,6 +116,7 @@ mod tests {
         SpendingKey::from_canonical_bytes(bytes)
             .expect("small seed is canonical")
             .derive_owner_pubkey(SCHEME)
+            .expect("a canonical key")
     }
 
     #[test]

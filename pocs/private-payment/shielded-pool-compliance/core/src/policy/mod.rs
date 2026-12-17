@@ -3,7 +3,10 @@
 
 use crate::{
     error::PolicyError,
-    types::Flags,
+    types::{
+        Bytes32,
+        Flags,
+    },
 };
 
 pub mod commit;
@@ -20,13 +23,13 @@ pub use crate::domain::tx_facts::TxFacts;
 /// circuits, so a version selects a circuit build and its verifiers; on chain the pool
 /// tells versions apart by `policySourceHash`, never by this value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum PolicyVersion {
     /// `circuits/lib/src/policy.nr`, mirrored in Rust by `reference::ReferencePolicy`.
-    V1,
-    /// `circuits/upgrade/policy.nr`: refuses any single payment over
-    /// `reference::SINGLE_TX_THRESHOLD`. It has no Rust mirror; only the upgrade test
-    /// builds it.
-    V2,
+    V1 = 1,
+    /// `circuits/upgrade/policy.nr`, mirrored by `reference::UpgradePolicy`: refuses
+    /// any single payment over `reference::SINGLE_TX_THRESHOLD`.
+    V2 = 2,
 }
 
 impl PolicyVersion {
@@ -36,6 +39,60 @@ impl PolicyVersion {
             Self::V1 => "circuits/lib/src/policy.nr",
             Self::V2 => "circuits/upgrade/policy.nr",
         }
+    }
+
+    /// `advance`, then `evaluate`, under this version's rules: the next state and its
+    /// flags, or the error that blocks the transaction. Both versions keep v1's one slot,
+    /// so a compliance note's state carries across an upgrade.
+    pub fn apply(
+        self,
+        tx: &TxFacts,
+        prev: PolicyState,
+    ) -> Result<PolicyOutcome, PolicyError> {
+        fn run<P: Policy<State = PolicyState>>(
+            tx: &TxFacts,
+            prev: PolicyState,
+        ) -> Result<PolicyOutcome, PolicyError> {
+            let state = P::advance(prev, tx)?;
+            let flags = P::evaluate(tx, prev, state)?;
+            Ok(PolicyOutcome { state, flags })
+        }
+        match self {
+            Self::V1 => run::<reference::ReferencePolicy>(tx, prev),
+            Self::V2 => run::<reference::UpgradePolicy>(tx, prev),
+        }
+    }
+}
+
+/// The state slots every policy version shares.
+pub type PolicyState = <reference::ReferencePolicy as Policy>::State;
+
+/// What `PolicyVersion::apply` lets through: the state the next compliance note
+/// carries, and the flags this transaction raised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyOutcome {
+    pub state: PolicyState,
+    pub flags: Flags,
+}
+
+/// The policy versions a wallet proves under, by the source hash a pool names for each.
+/// The pool tells policies apart by `policySourceHash` alone, so the wallet looks the
+/// version up there and refuses a policy it does not know.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnownPolicies(std::collections::BTreeMap<Bytes32, PolicyVersion>);
+
+impl KnownPolicies {
+    pub fn new(entries: impl IntoIterator<Item = (Bytes32, PolicyVersion)>) -> Self {
+        Self(entries.into_iter().collect())
+    }
+
+    /// Adds a policy, as when governance queues an upgrade.
+    pub fn insert(&mut self, source_hash: Bytes32, version: PolicyVersion) {
+        self.0.insert(source_hash, version);
+    }
+
+    pub fn version_of(&self, source_hash: Bytes32) -> Option<PolicyVersion> {
+        self.0.get(&source_hash).copied()
     }
 }
 

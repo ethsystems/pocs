@@ -2,11 +2,12 @@
 pragma solidity ^0.8.20;
 
 import {Test} from "forge-std/src/Test.sol";
+import {SchemeProfile} from "./SchemeProfile.sol";
 import {IAccessControl} from "@openzeppelin-contracts/access/IAccessControl.sol";
 import {AttestationRegistry} from "../src/AttestationRegistry.sol";
 import {AttesterRevocationTree} from "../src/AttesterRevocationTree.sol";
 
-contract AttestationRegistryTest is Test {
+contract AttestationRegistryTest is Test, SchemeProfile {
     AttestationRegistry public registry;
 
     uint256 constant EPOCH_SECONDS = 86400;
@@ -25,7 +26,7 @@ contract AttestationRegistryTest is Test {
         vm.warp(100 * EPOCH_SECONDS);
 
         registry = new AttestationRegistry(
-            EPOCH_SECONDS, MAX_ATTESTATION_EPOCHS, MIN_COHORT_SIZE, admin, timelock, OVERLAP_EPOCHS
+            EPOCH_SECONDS, MAX_ATTESTATION_EPOCHS, MIN_COHORT_SIZE, admin, timelock, OVERLAP_EPOCHS, scheme, treeCap
         );
         registry.addAttester(attester);
 
@@ -44,33 +45,51 @@ contract AttestationRegistryTest is Test {
 
     function testConstructorRevertsOnZeroEpochSeconds() public {
         vm.expectRevert(AttestationRegistry.ZeroEpochSeconds.selector);
-        new AttestationRegistry(0, MAX_ATTESTATION_EPOCHS, MIN_COHORT_SIZE, admin, timelock, OVERLAP_EPOCHS);
+        new AttestationRegistry(
+            0, MAX_ATTESTATION_EPOCHS, MIN_COHORT_SIZE, admin, timelock, OVERLAP_EPOCHS, scheme, treeCap
+        );
     }
 
     function testConstructorRevertsOnZeroAdmin() public {
         vm.expectRevert(AttestationRegistry.ZeroAddress.selector);
         new AttestationRegistry(
-            EPOCH_SECONDS, MAX_ATTESTATION_EPOCHS, MIN_COHORT_SIZE, address(0), timelock, OVERLAP_EPOCHS
+            EPOCH_SECONDS,
+            MAX_ATTESTATION_EPOCHS,
+            MIN_COHORT_SIZE,
+            address(0),
+            timelock,
+            OVERLAP_EPOCHS,
+            scheme,
+            treeCap
         );
     }
 
     function testConstructorRevertsOnZeroTimelock() public {
         vm.expectRevert(AttestationRegistry.ZeroAddress.selector);
         new AttestationRegistry(
-            EPOCH_SECONDS, MAX_ATTESTATION_EPOCHS, MIN_COHORT_SIZE, admin, address(0), OVERLAP_EPOCHS
+            EPOCH_SECONDS, MAX_ATTESTATION_EPOCHS, MIN_COHORT_SIZE, admin, address(0), OVERLAP_EPOCHS, scheme, treeCap
         );
     }
 
     function testConstructorRevertsOnOverlapAtOrAbovePeriod() public {
         vm.expectRevert(AttestationRegistry.OverlapTooLarge.selector);
         new AttestationRegistry(
-            EPOCH_SECONDS, MAX_ATTESTATION_EPOCHS, MIN_COHORT_SIZE, admin, timelock, MAX_ATTESTATION_EPOCHS
+            EPOCH_SECONDS,
+            MAX_ATTESTATION_EPOCHS,
+            MIN_COHORT_SIZE,
+            admin,
+            timelock,
+            MAX_ATTESTATION_EPOCHS,
+            scheme,
+            treeCap
         );
     }
 
     function testConstructorRevertsOnZeroMinCohortSize() public {
         vm.expectRevert(AttestationRegistry.MinCohortSizeZero.selector);
-        new AttestationRegistry(EPOCH_SECONDS, MAX_ATTESTATION_EPOCHS, 0, admin, timelock, OVERLAP_EPOCHS);
+        new AttestationRegistry(
+            EPOCH_SECONDS, MAX_ATTESTATION_EPOCHS, 0, admin, timelock, OVERLAP_EPOCHS, scheme, treeCap
+        );
     }
 
     // ========== addAttestations ==========
@@ -90,6 +109,22 @@ contract AttestationRegistryTest is Test {
 
         vm.prank(attester);
         vm.expectRevert(AttestationRegistry.CohortTooSmall.selector);
+        registry.addAttestations(subjects, expiresAt, 0);
+    }
+
+    /// @dev Under either scheme: the transfer circuit screens an output owner set to a
+    ///      sentinel only while no sentinel is attested.
+    function testAddAttestationsRevertsSentinelSubject() public {
+        bytes32[] memory subjects = _cohort(MIN_COHORT_SIZE, 0);
+
+        subjects[3] = bytes32(uint256(2 ** 160 + 4));
+        vm.prank(attester);
+        vm.expectRevert(AttestationRegistry.SentinelSubject.selector);
+        registry.addAttestations(subjects, expiresAt, 0);
+
+        subjects[3] = bytes32(uint256(2 ** 160 + 5));
+        vm.prank(attester);
+        vm.expectRevert(AttestationRegistry.SentinelSubject.selector);
         registry.addAttestations(subjects, expiresAt, 0);
     }
 
@@ -173,6 +208,17 @@ contract AttestationRegistryTest is Test {
         registry.addAttestations(subjects, expiresAt, 1);
 
         assertEq(registry.currentGeneration(), 1);
+    }
+
+    /// @dev The tree size is slot 1, after `AccessControl`'s role mapping.
+    function testAddAttestationsRevertsPastTwoTo20Leaves() public {
+        vm.store(address(registry), bytes32(uint256(1)), bytes32(uint256(2 ** 20 - MIN_COHORT_SIZE)));
+        vm.prank(attester);
+        registry.addAttestations(_cohort(MIN_COHORT_SIZE, 0), expiresAt, 0);
+
+        vm.prank(attester);
+        vm.expectRevert(AttestationRegistry.AttestationTreeFull.selector);
+        registry.addAttestations(_cohort(MIN_COHORT_SIZE, MIN_COHORT_SIZE), expiresAt, 0);
     }
 
     // ========== Attester management ==========
@@ -343,8 +389,9 @@ contract AttestationRegistryTest is Test {
     uint256 constant HISTORICAL_ROOT_INDEX_SLOT = 310;
 
     function testHistoricalRootRingWrapsAtCapacityPlusOne() public {
-        AttestationRegistry ring =
-            new AttestationRegistry(EPOCH_SECONDS, MAX_ATTESTATION_EPOCHS, 1, admin, timelock, OVERLAP_EPOCHS);
+        AttestationRegistry ring = new AttestationRegistry(
+            EPOCH_SECONDS, MAX_ATTESTATION_EPOCHS, 1, admin, timelock, OVERLAP_EPOCHS, scheme, treeCap
+        );
         ring.addAttester(attester);
 
         bytes32[] memory subjects1 = new bytes32[](1);

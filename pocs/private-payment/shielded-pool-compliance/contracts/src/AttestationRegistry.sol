@@ -4,7 +4,8 @@ pragma solidity ^0.8.20;
 import {IAttestationRegistry} from "./interfaces/IAttestationRegistry.sol";
 import {AttesterRevocationTree, AttesterRevocationTreeData} from "./AttesterRevocationTree.sol";
 import {LeanIMT, LeanIMTData} from "./LeanIMT.sol";
-import {HashScheme} from "./HashScheme.sol";
+import {HashScheme, SchemeHash} from "./HashScheme.sol";
+import {TreeCap} from "./DeploymentProfile.sol";
 import {PoseidonT6} from "poseidon-solidity/PoseidonT6.sol";
 import {AccessControl} from "@openzeppelin-contracts/access/AccessControl.sol";
 import {SafeCast} from "@openzeppelin-contracts/utils/math/SafeCast.sol";
@@ -28,9 +29,23 @@ contract AttestationRegistry is IAttestationRegistry, AccessControl {
     ///      batch-issuance frequency rather than per-leaf traffic.
     uint256 public constant MAX_HISTORICAL_ROOTS = 300;
 
-    /// @dev Must match the Rust `Profile` the clients run: the attestation tree
-    ///      hashes with it.
-    HashScheme internal constant HASH_SCHEME = HashScheme.PoseidonBn254V1;
+    /// @dev Under `TreeCap.CircuitDepthV1` the tree MUST NOT hold more than 2^20
+    ///      leaves, the circuits' attestation tree depth.
+    uint256 public constant MAX_ATTESTATION_LEAVES = 2 ** 20;
+
+    /// @dev The `TxFacts` sentinels, `2^160 + 4` and `2^160 + 5`. No subject may equal
+    ///      one under either scheme (SPEC "Attestation leaf").
+    bytes32 internal constant NO_COUNTERPARTY = bytes32(uint256(2 ** 160 + 4));
+    bytes32 internal constant NO_EXIT = bytes32(uint256(2 ** 160 + 5));
+
+    /// @notice The hash the attestation leaf, the attestation tree and the revocation
+    ///         tree use. MUST match the Rust `Profile` the clients run. An immutable,
+    ///         not a constant, so one build serves both profiles; reading it costs
+    ///         the same as reading a constant.
+    HashScheme public immutable HASH_SCHEME;
+    /// @notice The attestation tree's insertion cap; the pool checks it against its
+    ///         deployment profile.
+    TreeCap public immutable TREE_CAP;
 
     uint256 public immutable EPOCH_SECONDS;
     uint256 public immutable MAX_ATTESTATION_EPOCHS;
@@ -75,6 +90,9 @@ contract AttestationRegistry is IAttestationRegistry, AccessControl {
     error GenerationNotIncreasing();
     error OverlapTooLarge();
     error MinCohortSizeZero();
+    error AttestationTreeFull();
+    error SentinelSubject();
+    error UnknownTreeCap();
 
     constructor(
         uint256 epochSeconds,
@@ -82,8 +100,12 @@ contract AttestationRegistry is IAttestationRegistry, AccessControl {
         uint256 minCohortSize,
         address admin,
         address timelock,
-        uint256 overlapEpochs
+        uint256 overlapEpochs,
+        HashScheme hashScheme,
+        TreeCap treeCap
     ) {
+        if (hashScheme == HashScheme.Invalid) revert SchemeHash.UnknownHashScheme();
+        if (treeCap == TreeCap.Invalid) revert UnknownTreeCap();
         if (epochSeconds == 0) revert ZeroEpochSeconds();
         if (admin == address(0) || timelock == address(0)) revert ZeroAddress();
         if (overlapEpochs >= maxAttestationEpochs) revert OverlapTooLarge();
@@ -93,12 +115,14 @@ contract AttestationRegistry is IAttestationRegistry, AccessControl {
         MAX_ATTESTATION_EPOCHS = maxAttestationEpochs;
         MIN_COHORT_SIZE = minCohortSize;
         OVERLAP_EPOCHS = overlapEpochs;
+        HASH_SCHEME = hashScheme;
+        TREE_CAP = treeCap;
 
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
         _grantRole(TIMELOCK_ROLE, timelock);
 
         minAcceptedGenerationActivationEpoch = type(uint256).max;
-        _revocationTree.init();
+        _revocationTree.init(hashScheme);
     }
 
     function currentEpoch() public view returns (uint256) {
@@ -123,11 +147,46 @@ contract AttestationRegistry is IAttestationRegistry, AccessControl {
         bytes32 rootBefore = attestationRoot();
         uint64 issuedAt = uint64(block.timestamp);
 
+        _requireTreeRoom(n);
         for (uint256 i = 0; i < n; i++) {
-            _issueOne(subjectPubkeyHashes[i], generation, issuedAt, expiresAt);
+            bytes32 subject = subjectPubkeyHashes[i];
+            if (subject == NO_COUNTERPARTY || subject == NO_EXIT) revert SentinelSubject();
+        }
+
+        // One dispatch per batch, so the Poseidon loop is SPC's loop.
+        if (HASH_SCHEME == HashScheme.PoseidonBn254V1) {
+            for (uint256 i = 0; i < n; i++) {
+                bytes32 subject = subjectPubkeyHashes[i];
+                _insertLeaf(
+                    _attestationLeaf(subject, generation, issuedAt, expiresAt), subject, generation, issuedAt, expiresAt
+                );
+            }
+        } else if (HASH_SCHEME == HashScheme.KeccakPqspV1) {
+            for (uint256 i = 0; i < n; i++) {
+                bytes32 subject = subjectPubkeyHashes[i];
+                _insertLeaf(
+                    SchemeHash.keccakAttestationLeaf(subject, msg.sender, generation, issuedAt, expiresAt),
+                    subject,
+                    generation,
+                    issuedAt,
+                    expiresAt
+                );
+            }
+        } else {
+            revert SchemeHash.UnknownHashScheme();
         }
 
         _advanceAttestationRoot(rootBefore);
+    }
+
+    /// @dev The insertion cap. One check covers the whole batch, so a batch that would
+    ///      exceed the cap reverts before it hashes any leaf.
+    function _requireTreeRoom(uint256 inserts) internal view {
+        if (TREE_CAP == TreeCap.CircuitDepthV1) {
+            if (_attestationTree.size + inserts > MAX_ATTESTATION_LEAVES) revert AttestationTreeFull();
+            return;
+        }
+        revert UnknownTreeCap();
     }
 
     function _checkExpiry(uint64 expiresAt) internal view {
@@ -150,12 +209,14 @@ contract AttestationRegistry is IAttestationRegistry, AccessControl {
         if (generation > gen) currentGeneration = generation;
     }
 
-    function _issueOne(bytes32 subjectPubkeyHash, uint64 generation, uint64 issuedAt, uint64 expiresAt) internal {
-        bytes32 leaf = _attestationLeaf(subjectPubkeyHash, generation, issuedAt, expiresAt);
+    function _insertLeaf(bytes32 leaf, bytes32 subjectPubkeyHash, uint64 generation, uint64 issuedAt, uint64 expiresAt)
+        internal
+    {
         _attestationTree.insert(HASH_SCHEME, uint256(leaf));
         emit AttestationAdded(leaf, subjectPubkeyHash, msg.sender, generation, issuedAt, expiresAt);
     }
 
+    /// @dev The `PoseidonBn254V1` leaf.
     function _attestationLeaf(bytes32 subjectPubkeyHash, uint64 generation, uint64 issuedAt, uint64 expiresAt)
         internal
         view
@@ -227,7 +288,7 @@ contract AttestationRegistry is IAttestationRegistry, AccessControl {
     function addAttester(address attester) external onlyRole(DEFAULT_ADMIN_ROLE) {
         if (attester == address(0)) revert ZeroAddress();
         _grantRole(ATTESTER_ROLE, attester);
-        _revocationTree.insert(attester);
+        _revocationTree.insert(HASH_SCHEME, attester);
         emit AttesterAdded(attester);
     }
 
@@ -236,7 +297,7 @@ contract AttestationRegistry is IAttestationRegistry, AccessControl {
     ///         against the resulting `attesterRevocationRoot`.
     function removeAttester(address attester) external onlyRole(DEFAULT_ADMIN_ROLE) {
         _revokeRole(ATTESTER_ROLE, attester);
-        _revocationTree.remove(attester);
+        _revocationTree.remove(HASH_SCHEME, attester);
         emit AttesterRemoved(attester);
     }
 
@@ -248,7 +309,7 @@ contract AttestationRegistry is IAttestationRegistry, AccessControl {
         uint64 current = _revocationTree.revokedAtEpochOf(attester);
         if (newRevokedAtEpoch >= current || newRevokedAtEpoch < currentEpoch()) revert RevocationNotMonotone();
 
-        _revocationTree.lower(attester, newRevokedAtEpoch);
+        _revocationTree.lower(HASH_SCHEME, attester, newRevokedAtEpoch);
         emit AttesterRevocationLowered(attester, newRevokedAtEpoch);
     }
 

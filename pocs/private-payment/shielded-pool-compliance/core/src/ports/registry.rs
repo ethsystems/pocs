@@ -12,9 +12,12 @@ use crate::{
         keys::OwnerPubkey,
     },
     error::ChainError,
-    ports::merkle::{
-        LeafIndex,
-        MerklePath,
+    ports::{
+        chain::BlockPin,
+        merkle::{
+            LeafIndex,
+            MerklePath,
+        },
     },
     types::Address,
 };
@@ -44,9 +47,13 @@ pub struct AttestationRecord {
 
 pub trait AttestationSource: Send + Sync {
     /// `None` when no instance covers `owner_pubkey` currently, e.g. its attestation
-    /// has not been issued yet or every issued instance has expired.
+    /// has not been issued yet or every issued instance has expired. `at` is the block
+    /// of the `ChainSnapshot` the caller builds against: a remote source MUST answer as
+    /// of that block, so the record's revocation status opens against that snapshot's
+    /// `attester_revocation_root`. `None` reads the head.
     fn current_attestation(
         &self,
         owner_pubkey: OwnerPubkey,
+        at: Option<BlockPin>,
     ) -> impl Future<Output = Result<Option<AttestationRecord>, ChainError>> + Send;
 }

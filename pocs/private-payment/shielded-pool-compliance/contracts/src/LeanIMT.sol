@@ -27,7 +27,9 @@ import {HashScheme, SchemeHash} from "./HashScheme.sol";
 // This file keeps `InternalLeanIMT._insert`, `_has` and `_root` behind the public
 // `LeanIMT` wrapper. Upstream hashes with `PoseidonT3` and rejects leaves at or above
 // the BN254 modulus; here both go through the caller's `HashScheme`. The
-// `PoseidonBn254V1` path is the upstream code, so storage, roots and reverts match.
+// `PoseidonBn254V1` path is the upstream code, so storage, roots and reverts match,
+// except that upstream's `LeafGreaterThanSnarkScalarField` is `LeafNotAWord`: the
+// check now depends on the scheme.
 // Only the functions the pool and the registry call are kept.
 
 struct LeanIMTData {
@@ -43,7 +45,8 @@ struct LeanIMTData {
     mapping(uint256 => uint256) leaves;
 }
 
-error LeafGreaterThanSnarkScalarField();
+/// @notice The leaf is not a word of the tree's scheme (`SchemeHash.isWord`).
+error LeafNotAWord();
 error LeafCannotBeZero();
 error LeafAlreadyExists();
 
@@ -59,7 +62,7 @@ library LeanIMT {
     /// @return The new hash of the node after the leaf has been inserted.
     function insert(LeanIMTData storage self, HashScheme scheme, uint256 leaf) public returns (uint256) {
         if (!SchemeHash.isWord(scheme, leaf)) {
-            revert LeafGreaterThanSnarkScalarField();
+            revert LeafNotAWord();
         } else if (leaf == 0) {
             revert LeafCannotBeZero();
         } else if (_has(self, leaf)) {

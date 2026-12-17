@@ -4,7 +4,11 @@ use super::Policy;
 use crate::{
     STATE_DOMAIN,
     error::CryptoError,
-    hash::HashScheme,
+    hash::{
+        HashScheme,
+        keccak_tagged,
+        tags,
+    },
     poseidon::{
         poseidon3,
         poseidon4,
@@ -12,7 +16,7 @@ use crate::{
     types::Bytes32,
 };
 
-/// `PADDED = 3 * ceil(K / 3)`. Padding is pool-side, so no length crosses the policy
+/// `PADDED = 3 * ceil(K / 3)` under `PoseidonBn254V1`. Padding is pool-side, so no length crosses the policy
 /// interface.
 pub const fn padded(k: usize) -> usize {
     3 * k.div_ceil(3)
@@ -31,8 +35,23 @@ pub fn state_tag<P: Policy>(
             Fr::try_from(policy_source_hash)?,
             Fr::from(P::K as u64),
         ))),
+        HashScheme::KeccakPqspV1 => {
+            // shielded-pool-pq SPEC "Off-circuit hashes": `policy::K` MUST be at least
+            // 1. A policy with no slots is a build mistake, so this panics like
+            // `commit`'s length check.
+            assert!(P::K >= 1, "policy::K must be at least 1");
+            Ok(keccak_tagged(
+                &tags::SDOM,
+                &[policy_source_hash.as_ref(), &(P::K as u64).to_le_bytes()],
+            ))
+        }
     }
 }
+
+/// Slots per Keccak `chunk` call (shielded-pool-pq SPEC "State commitment"): 10
+/// `le8` slots after the 16-byte tag and the 32-byte accumulator fill 128 of the 135
+/// bytes of one block.
+const KECCAK_SLOTS_PER_CHUNK: usize = 10;
 
 /// # Panics
 ///
@@ -60,6 +79,17 @@ pub fn commit<P: Policy>(
                 acc = poseidon4(acc, chunk[0], chunk[1], chunk[2]);
             }
             Ok(Bytes32::from(acc))
+        }
+        HashScheme::KeccakPqspV1 => {
+            let padded = KECCAK_SLOTS_PER_CHUNK * P::K.div_ceil(KECCAK_SLOTS_PER_CHUNK);
+            let mut slots = vec![0u64; padded];
+            slots[..P::K].copy_from_slice(state.as_ref());
+            let mut acc = tag;
+            for chunk in slots.chunks(KECCAK_SLOTS_PER_CHUNK) {
+                let le: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+                acc = keccak_tagged(&tags::SLOTS, &[acc.as_ref(), &le]);
+            }
+            Ok(acc)
         }
     }
 }
@@ -156,6 +186,53 @@ mod tests {
         let c3 =
             commit::<ThreeSlotPolicy>(SCHEME, tag3, &[7, 9, 0]).expect("canonical tag");
         assert_ne!(c2, c3);
+    }
+
+    struct ElevenSlotPolicy;
+    impl Policy for ElevenSlotPolicy {
+        const K: usize = 11;
+        type State = [u64; 11];
+        fn zero() -> Self::State {
+            [0; 11]
+        }
+        fn advance(prev: Self::State, _tx: &TxFacts) -> Result<Self::State, PolicyError> {
+            Ok(prev)
+        }
+        fn evaluate(
+            _tx: &TxFacts,
+            _prev: Self::State,
+            _next: Self::State,
+        ) -> Result<Flags, PolicyError> {
+            Ok(Flags::NONE)
+        }
+    }
+
+    /// shielded-pool-pq SPEC "State commitment": `STATE_TAG` is 56 bytes, and K = 11
+    /// pads to 20 slots, two `chunk` calls of 128 bytes each.
+    #[test]
+    fn keccak_state_tag_and_commit_follow_the_spec() {
+        use crate::hash::spec_keccak;
+        const KECCAK: HashScheme = HashScheme::KeccakPqspV1;
+
+        let source = Bytes32::from([0xff; 32]);
+        let tag = state_tag::<ElevenSlotPolicy>(KECCAK, source).expect("any word");
+        assert_eq!(
+            tag,
+            spec_keccak(&[&tags::SDOM, &[0xff; 32], &11u64.to_le_bytes()], 56)
+        );
+
+        let state: [u64; 11] = core::array::from_fn(|i| i as u64 + 1);
+        let le = |slots: &[u64]| -> Vec<u8> {
+            let mut out: Vec<u8> = slots.iter().flat_map(|s| s.to_le_bytes()).collect();
+            out.resize(80, 0);
+            out
+        };
+        let first = spec_keccak(&[&tags::SLOTS, tag.as_ref(), &le(&state[..10])], 128);
+        let second = spec_keccak(&[&tags::SLOTS, first.as_ref(), &le(&state[10..])], 128);
+        assert_eq!(
+            commit::<ElevenSlotPolicy>(KECCAK, tag, &state).expect("any tag"),
+            second
+        );
     }
 
     struct MismatchedPolicy;

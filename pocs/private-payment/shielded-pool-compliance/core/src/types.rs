@@ -2,12 +2,16 @@ use std::fmt;
 
 use ark_bn254::Fr;
 use num_bigint::BigUint;
+use zeroize::Zeroize;
 
 use crate::error::CryptoError;
 
 /// The crate's port currency for every field-element-shaped value crossing a module
 /// boundary. Construct from untrusted bytes only through `TryFrom<Bytes32> for Fr`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// `Zeroize` lets a holder of a secret word (a salt, a key) wipe its own copy. The type
+/// is `Copy`, so a wipe reaches only that copy, never the copies made before it. No
+/// witness type wipes itself.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Zeroize)]
 pub struct Bytes32([u8; 32]);
 
 impl From<[u8; 32]> for Bytes32 {
@@ -138,7 +142,8 @@ impl Flags {
 
 /// An Ethereum address. Always below `2^160`, so the field-element conversion the SPEC
 /// calls `token < 2^160` is infallible: 20 bytes never reach the BN254 modulus.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// Derives `Zeroize` for the same witness types as `Bytes32`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Zeroize)]
 pub struct Address([u8; 20]);
 
 impl From<[u8; 20]> for Address {

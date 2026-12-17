@@ -76,6 +76,7 @@ use crate::{
         },
     },
     ports::prover::CircuitProof,
+    profile::Profile,
     run::{
         COMMITTEE_VERSION,
         Deployment,
@@ -91,7 +92,6 @@ use crate::{
     scenario::{
         AUDIT_KEY,
         MUSDC,
-        PROFILE,
         SHIELDED,
         Scenario,
         ShieldedPersona,
@@ -883,8 +883,8 @@ impl Run {
     ) -> Result<Step<'static>, MoveError> {
         let reconstruction = self.reconstruct(subject)?;
         let (epoch, committee_version) = (self.epoch(), COMMITTEE_VERSION);
-        let owner = subject.owner();
-        let key = audit_key();
+        let owner = subject.owner(self.profile);
+        let key = audit_key(self.profile);
         let aad = PayloadKind::ComplianceNoteToCommittee { committee_version }.aad();
         let notes: Vec<u32> = self
             .recorded_notes(&[])
@@ -1068,7 +1068,7 @@ impl Run {
                         VALUE_NOTE,
                         "Value note (0x01)",
                         persona
-                            .viewing_key()
+                            .viewing_key(self.profile)
                             .decrypt(&element.ciphertext, &aad)
                             .is_ok(),
                     )
@@ -1081,7 +1081,7 @@ impl Run {
                         COMPLIANCE_NOTE,
                         "Compliance note to the owner (0x02)",
                         persona
-                            .compliance_viewing_key()
+                            .compliance_viewing_key(self.profile)
                             .decrypt(&element.ciphertext, &aad)
                             .is_ok(),
                     )
@@ -1093,7 +1093,9 @@ impl Run {
                         AUDIT,
                         COMPLIANCE_NOTE,
                         "Compliance note to the audit committee (0x03)",
-                        audit_key().decrypt(&element.ciphertext, &aad).is_ok(),
+                        audit_key(self.profile)
+                            .decrypt(&element.ciphertext, &aad)
+                            .is_ok(),
                     )
                 }
             };
@@ -1158,7 +1160,7 @@ impl Run {
         let mut wallets = BTreeMap::new();
 
         for persona in SHIELDED {
-            let viewing_key = persona.viewing_key();
+            let viewing_key = persona.viewing_key(self.profile);
             let spending_key = persona.spending_key();
             let mut amount = 0u128;
             let mut notes = Vec::new();
@@ -1173,7 +1175,7 @@ impl Run {
                     .expect("value note plaintext")
                     .into_note();
                 let nullifier = value
-                    .nullifier(PROFILE.hash, &spending_key)
+                    .nullifier(self.profile.hash, &spending_key)
                     .expect("nullifier");
                 if !self
                     .chain
@@ -1311,8 +1313,9 @@ fn owned(bytes: &[u8]) -> Hex<'static> {
     bytes.to_vec().into()
 }
 
-/// Opens a sealed note for the checks of SPEC Section 4.3. Every key in this PoC is
-/// a k256 key under the one domain, and all three key types decrypt alike.
+/// Opens a sealed note for the checks of SPEC Section 4.3. All three key types decrypt
+/// alike under the one domain. The trace does not name its profile's cipher, and a key
+/// opens nothing sealed under another KEM, so each cipher is tried in turn.
 pub fn open(
     domain: &NoteDomain<'_>,
     key: &Key<'_>,
@@ -1321,10 +1324,17 @@ pub fn open(
     if &*domain.tag != DOMAIN_TAG {
         return None;
     }
-    ViewingKey::from_bytes(PROFILE.note_cipher, &key.secret)
-        .ok()?
-        .decrypt(&sealed.ciphertext, &sealed.aad)
-        .ok()
+    [
+        crate::crypto::encryption::NoteCipher::SealringK256V1,
+        crate::crypto::encryption::NoteCipher::SealringXWingV1,
+    ]
+    .into_iter()
+    .find_map(|cipher| {
+        ViewingKey::from_bytes(cipher, &key.secret)
+            .ok()?
+            .decrypt(&sealed.ciphertext, &sealed.aad)
+            .ok()
+    })
 }
 
 /// A step's copy for a reader who does not know the protocol (SPEC Section 5.7).
@@ -1731,6 +1741,7 @@ fn events(logs: &[Log]) -> Vec<Event<'static>> {
 pub(crate) fn header(
     scenario: &Scenario,
     deployment: &Deployment,
+    profile: Profile,
     poc: Str<'static>,
 ) -> Header<'static> {
     let shielded = SHIELDED.into_iter().map(|p| Persona {
@@ -1738,7 +1749,7 @@ pub(crate) fn header(
         label: p.label.into(),
         role: "attested account holder with a shielded wallet".into(),
         address: None,
-        owner_pubkey: Some(owned(p.owner().as_bytes32().as_ref())),
+        owner_pubkey: Some(owned(p.owner(profile).as_bytes32().as_ref())),
         keys: vec![
             Key {
                 id: VIEWING.into(),

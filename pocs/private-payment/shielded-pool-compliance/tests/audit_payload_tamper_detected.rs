@@ -22,7 +22,7 @@ use shielded_pool_compliance::{
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tampered_committee_element_is_rejected_not_silently_skipped() {
     let stage = Stage::open(base_epoch()).await;
-    let mut alice = TestWallet::new();
+    let mut alice = TestWallet::new(&stage.ctx);
     enroll(&stage, &[&alice]).await;
     mint_and_approve(&stage.harness, &stage.deployment, DEPLOYER, 1_000).await;
 
@@ -47,10 +47,11 @@ async fn a_tampered_committee_element_is_rejected_not_silently_skipped() {
     *tampered_bytes
         .last_mut()
         .expect("a deposit payload is nonempty") ^= 0xff;
-    let tampered_payload = Payload::decode(PROFILE.payload, &tampered_bytes)
+    let tampered_payload = Payload::decode(stage.profile().payload, &tampered_bytes)
         .expect("flipping one ciphertext byte does not change the framing shape");
 
-    let auditor = Auditor::new(stage.audit_key, PROFILE);
+    let auditor = Auditor::new(stage.audit_key, stage.deployment.profile)
+        .expect("the stage's audit key fits its profile");
     let err = auditor
         .reconstruct_chain(
             stage.ctx.state_tag,

@@ -2,8 +2,9 @@
 pragma solidity ^0.8.20;
 
 import {Test} from "forge-std/src/Test.sol";
-import {PoseidonT3} from "poseidon-solidity/PoseidonT3.sol";
+import {SchemeProfile} from "./SchemeProfile.sol";
 import {AttesterRevocationTree, AttesterRevocationTreeData} from "../src/AttesterRevocationTree.sol";
+import {HashScheme} from "../src/HashScheme.sol";
 
 /// @notice Thin harness exposing the internal library over its own storage,
 ///         so the library's mechanics are testable independent of
@@ -12,23 +13,25 @@ contract AttesterRevocationTreeHarness {
     using AttesterRevocationTree for AttesterRevocationTreeData;
 
     AttesterRevocationTreeData internal _tree;
+    HashScheme internal immutable SCHEME;
 
     /// @dev Mirrors `AttestationRegistry`'s constructor. Without it `root()` reads
     ///      zero rather than the all-empty-slots root.
-    constructor() {
-        _tree.init();
+    constructor(HashScheme scheme) {
+        SCHEME = scheme;
+        _tree.init(scheme);
     }
 
     function insert(address attester) external returns (bytes32) {
-        return _tree.insert(attester);
+        return _tree.insert(SCHEME, attester);
     }
 
     function remove(address attester) external returns (bytes32) {
-        return _tree.remove(attester);
+        return _tree.remove(SCHEME, attester);
     }
 
     function lower(address attester, uint64 newRevokedAtEpoch) external returns (bytes32) {
-        return _tree.lower(attester, newRevokedAtEpoch);
+        return _tree.lower(SCHEME, attester, newRevokedAtEpoch);
     }
 
     function root() external view returns (bytes32) {
@@ -44,27 +47,27 @@ contract AttesterRevocationTreeHarness {
     }
 }
 
-contract AttesterRevocationTreeTest is Test {
+contract AttesterRevocationTreeTest is Test, SchemeProfile {
     AttesterRevocationTreeHarness internal harness;
 
     function setUp() public {
-        harness = new AttesterRevocationTreeHarness();
+        harness = new AttesterRevocationTreeHarness(scheme);
     }
 
-    function _emptyLeaf() internal pure returns (uint256) {
-        return PoseidonT3.hash([uint256(0), uint256(0)]);
+    function _emptyLeaf() internal view returns (uint256) {
+        return _revocationLeaf(address(0), 0);
     }
 
     /// @dev Hand-rolled depth-5 rebuild over whatever pairs are populated, for
     ///      cross-checking the library's root against an independent
     ///      computation.
-    function _expectedRoot(address[] memory attesters, uint64[] memory revokedAt) internal pure returns (bytes32) {
+    function _expectedRoot(address[] memory attesters, uint64[] memory revokedAt) internal view returns (bytes32) {
         uint256 capacity = 32;
         uint256[] memory nodes = new uint256[](capacity);
-        uint256 empty = PoseidonT3.hash([uint256(0), uint256(0)]);
+        uint256 empty = _emptyLeaf();
         for (uint256 i = 0; i < capacity; i++) {
             if (i < attesters.length) {
-                nodes[i] = PoseidonT3.hash([uint256(uint160(attesters[i])), uint256(revokedAt[i])]);
+                nodes[i] = _revocationLeaf(attesters[i], revokedAt[i]);
             } else {
                 nodes[i] = empty;
             }
@@ -73,7 +76,7 @@ contract AttesterRevocationTreeTest is Test {
         while (levelSize > 1) {
             uint256 half = levelSize / 2;
             for (uint256 i = 0; i < half; i++) {
-                nodes[i] = PoseidonT3.hash([nodes[2 * i], nodes[2 * i + 1]]);
+                nodes[i] = _node(nodes[2 * i], nodes[2 * i + 1]);
             }
             levelSize = half;
         }

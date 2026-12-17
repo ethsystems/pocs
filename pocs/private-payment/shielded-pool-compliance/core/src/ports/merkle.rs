@@ -6,8 +6,30 @@
 
 use crate::{
     error::MerkleError,
+    hash::HashScheme,
     types::Bytes32,
 };
+
+/// How many leaves an append-only tree may hold: `TreeCap` in the contracts, which
+/// cap the pool's commitment tree and the registry's attestation tree by it. Code 0 is
+/// invalid, and a code is never reassigned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum TreeCap {
+    /// At most `2^D` leaves for a tree of depth `D`, the depth the circuits prove
+    /// membership at: `ShieldedPool.MAX_COMMITMENT_LEAVES` and
+    /// `AttestationRegistry.MAX_ATTESTATION_LEAVES`.
+    CircuitDepthV1 = 1,
+}
+
+impl TreeCap {
+    /// The most leaves a tree of `depth` may hold.
+    pub const fn max_leaves(self, depth: u32) -> u64 {
+        match self {
+            Self::CircuitDepthV1 => 1 << depth,
+        }
+    }
+}
 
 /// Which side of a hash pair the proved node sits on. `Right` means the node is the
 /// right child and its sibling is on the left, matching `indices[i] == true` in the
@@ -121,6 +143,8 @@ impl MerklePath {
 /// which internally synchronizes `insert`, so `&self` insertion is genuinely safe to
 /// share across threads even though this crate only ever calls it from one owner.
 pub trait MerkleStore: Send + Sync {
+    /// The scheme the tree hashes its nodes with.
+    fn scheme(&self) -> HashScheme;
     fn root(&self) -> Option<Bytes32>;
     fn size(&self) -> u64;
     fn get_proof(&self, index: LeafIndex) -> Result<MerklePath, MerkleError>;

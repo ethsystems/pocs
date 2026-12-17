@@ -2,15 +2,12 @@
 //! names and grouping mirror each `circuits/*/src/main.nr`'s parameter list; the
 //! `BbProver` adapter is what flattens these into `Prover.toml`.
 //!
-//! Concrete to `policy::reference::ReferencePolicy`, not generic over `Policy`: this
-//! deployment has exactly one policy (`policy::K = 1`), and `ports::prover::ProofRequest`
-//! is a plain enum over these four types, which a generic parameter would infect.
+//! Concrete to `policy::PolicyState`, not generic over `Policy`: every policy version
+//! shares its slots (`policy::K = 1`), and `ports::prover::ProofRequest` is a plain enum
+//! over these four types, which a generic parameter would infect.
 
+pub use crate::policy::PolicyState;
 use crate::{
-    policy::{
-        Policy,
-        reference::ReferencePolicy,
-    },
     ports::merkle::MerklePath,
     types::{
         Address,
@@ -33,9 +30,6 @@ use super::{
         ungated_withdraw,
     },
 };
-
-/// The concrete policy state shape for this deployment's single reference policy.
-pub type PolicyState = <ReferencePolicy as Policy>::State;
 
 /// Mirrors `spc_lib::attestation::AttestationWitness`. `attestation_proof`'s length is
 /// the circuit's `att_proof_length`; `revocation_proof` is always the full

@@ -18,8 +18,8 @@ use shielded_pool_compliance::{
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn authority_issues_a_cohort_covering_alice_and_bob() {
     let stage = Stage::open(base_epoch()).await;
-    let alice = TestWallet::new();
-    let bob = TestWallet::new();
+    let alice = TestWallet::new(&stage.ctx);
+    let bob = TestWallet::new(&stage.ctx);
 
     let minimum = min_cohort_size(&stage.harness, &stage.deployment).await;
     assert!(
@@ -66,7 +66,7 @@ async fn authority_issues_a_cohort_covering_alice_and_bob() {
         let record = stage
             .ctx
             .rpc
-            .current_attestation(wallet.owner)
+            .current_attestation(wallet.owner, None)
             .await
             .expect("registry read")
             .expect("the cohort covers this subject");
@@ -75,7 +75,7 @@ async fn authority_issues_a_cohort_covering_alice_and_bob() {
         assert_eq!(record.attester, to_crate_address(stage.harness.deployer()));
         assert_eq!(
             leaves[record.leaf_index.0 as usize],
-            subject_leaf(&record, wallet.owner)
+            subject_leaf(stage.profile().hash, &record, wallet.owner)
         );
         // Never revoked: no epoch can reach `u64::MAX`, so the in-circuit
         // `epoch < revoked_at` holds for the whole life of the deployment.
@@ -96,6 +96,7 @@ async fn grant_attester(stage: &Stage) {
 }
 
 fn subject_leaf(
+    scheme: shielded_pool_compliance::hash::HashScheme,
     record: &shielded_pool_compliance::ports::registry::AttestationRecord,
     owner: shielded_pool_compliance::domain::keys::OwnerPubkey,
 ) -> shielded_pool_compliance::types::Bytes32 {
@@ -106,6 +107,6 @@ fn subject_leaf(
         issued_at: record.issued_at,
         expires_at: record.expires_at,
     }
-    .hash(SCHEME)
+    .hash(scheme)
     .expect("canonical owner pubkey")
 }

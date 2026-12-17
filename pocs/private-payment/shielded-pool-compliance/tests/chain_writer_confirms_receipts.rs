@@ -21,7 +21,7 @@ fn bn254_modulus() -> BigUint {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn confirmed_deposits_accept_hashes_above_the_bn254_modulus_and_report_a_revert() {
     let stage = Stage::open(base_epoch()).await;
-    let mut alice = TestWallet::new();
+    let mut alice = TestWallet::new(&stage.ctx);
     enroll(&stage, &[&alice]).await;
     mint_and_approve(&stage.harness, &stage.deployment, DEPLOYER, ATTEMPTS).await;
 

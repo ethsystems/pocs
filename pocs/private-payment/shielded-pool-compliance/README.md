@@ -22,6 +22,13 @@ Coverage and readability are separate properties. The policy runs on every gated
 
 [SPEC.md](SPEC.md) is authoritative. Trust assumptions, threat model, and guarantees are documented in [Security Model](SPEC.md#security-model).
 
+## Deployment profiles
+
+The contracts and the client run under one `Profile`. The pool names it by its `DEPLOYMENT_PROFILE` code, and its constructor checks every other code against it ([Profile codes](SPEC.md#on-chain-state)):
+
+- `UltraHonkPoseidonV1` (code 1): Poseidon over BN254, field-element public inputs, sealring over secp256k1 for notes and the audit channel, UltraHonk proofs, and trees capped at their circuit depth (`CircuitDepthV1`). This README describes this profile.
+- `Binius64KeccakV1` (code 2): tagged Keccak-256 (`KeccakPqspV1`), `Bytes32WordsV1` public inputs, X-Wing sealring for notes and the audit channel (`SealringXWingV1`), `Binius64R10V1` proofs, and trees capped at their circuit depth (`CircuitDepthV1`). This crate carries its hashes, ciphers, encodings and contract arms, but no Binius64 prover or verifier. `contracts/test/KeccakDeployment.t.sol` deploys it on mock verifiers, `tests/tree_parity.rs` checks its trees against the contracts, and `tests/pq_encoding_vectors.rs` and `contracts/test/EncodingVectors.t.sol` check its Rust and Solidity hashes and encodings against the test vectors in [`vectors/encodings-v1.json`](vectors/encodings-v1.json).
+
 ## Prerequisites
 
 - [Rust](https://www.rust-lang.org/tools/install) 1.90, edition 2024 (pinned in `rust-toolchain.toml`)
@@ -208,7 +215,7 @@ shielded-pool-compliance/
 
 ## Cryptographic assumptions
 
-Everything here inherits the parent's primitive choices and adds no new curve.
+Under the default ciphers, everything here inherits the parent's primitive choices and adds no new curve. The `SealringXWingV1` note and audit ciphers add X-Wing, which combines ML-KEM-768 with X25519.
 
 | Primitive | Instantiation | Assumption |
 |---|---|---|
@@ -216,10 +223,10 @@ Everything here inherits the parent's primitive choices and adds no new curve.
 | Proving system | UltraHonk over BN254 via Noir and Barretenberg, zero-knowledge flavor selected explicitly | Knowledge soundness, plus a correct verifying key bound to the deployed verifier. The default flavor is a SNARK whose commitments are functions of the witness, so the ZK flavor is required for every confidentiality claim |
 | Commitment tree | LeanIMT, inherited | Collision resistance of the node hash |
 | Attestation tree | LeanIMT, inherited | The same, plus an honest Compliance Authority for issuance |
-| Note encryption | ECDH, HKDF, and an AEAD, inherited | Elliptic-curve hardness only. A classical attack on the curve or a quantum computer exposes every past note. No hybrid or post-quantum path yet. |
+| Note encryption | ECDH, HKDF, and an AEAD, inherited | Elliptic-curve hardness only. A classical attack on the curve or a quantum computer exposes every past note. Under `SealringXWingV1`, a note stays confidential while either ML-KEM-768 or X25519 holds |
 | Audit channel | Silent Threshold Encryption retargeted to BN254 | Security in the Generic Group Model, plus a KZG powers-of-tau reference string. The committee is fixed between setups, and the per-ciphertext threshold is chosen by the encryptor. Research code, non-production |
 
-The compliance state is a hash commitment, so the accumulator is not a harvest-now-decrypt-later target. The audit channel and the note channel are.
+The compliance state is a hash commitment, so the accumulator is not a harvest-now-decrypt-later target. Under the default ciphers, the audit channel and the note channel are.
 
 `scripts/generate-verifiers.sh` passes `-t evm`, never `-t evm-no-zk`. The
 non-ZK flavor commits to the witness, which would void every confidentiality

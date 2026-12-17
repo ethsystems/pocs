@@ -37,6 +37,7 @@ use crate::{
         Circuit,
         CircuitProof,
         ProofRequest,
+        ProofSystem,
         Prover,
     },
     types::Bytes32,
@@ -244,6 +245,10 @@ fn chunk_proof(flat: &[u8]) -> Result<Vec<Vec<u8>>, ProverError> {
 }
 
 impl Prover for BbProver {
+    fn proof_system(&self) -> ProofSystem {
+        ProofSystem::UltraHonkV1
+    }
+
     fn prove(&self, request: &ProofRequest) -> Result<CircuitProof, ProverError> {
         let circuit = request.circuit();
         let dir = self
@@ -709,13 +714,15 @@ mod tests {
                 crate::domain::witness::OutputNoteWitness {
                     amount: 5,
                     owner: SpendingKey::random(&mut rand::rng())
-                        .derive_owner_pubkey(SCHEME),
+                        .derive_owner_pubkey(SCHEME)
+                        .expect("a canonical key"),
                     salt: Bytes32::from([13u8; 32]),
                 },
                 crate::domain::witness::OutputNoteWitness {
                     amount: 5,
                     owner: SpendingKey::random(&mut rand::rng())
-                        .derive_owner_pubkey(SCHEME),
+                        .derive_owner_pubkey(SCHEME)
+                        .expect("a canonical key"),
                     salt: Bytes32::from([14u8; 32]),
                 },
             ],
@@ -776,13 +783,15 @@ mod tests {
                 crate::domain::witness::OutputNoteWitness {
                     amount: 5,
                     owner: SpendingKey::random(&mut rand::rng())
-                        .derive_owner_pubkey(SCHEME),
+                        .derive_owner_pubkey(SCHEME)
+                        .expect("a canonical key"),
                     salt: Bytes32::from([14u8; 32]),
                 },
                 crate::domain::witness::OutputNoteWitness {
                     amount: 10,
                     owner: SpendingKey::random(&mut rand::rng())
-                        .derive_owner_pubkey(SCHEME),
+                        .derive_owner_pubkey(SCHEME)
+                        .expect("a canonical key"),
                     salt: Bytes32::from([15u8; 32]),
                 },
             ],

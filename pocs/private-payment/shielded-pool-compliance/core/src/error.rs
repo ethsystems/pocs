@@ -6,10 +6,16 @@
 //! `ProverError`, `MerkleError`, and `ChainError` belong here too, and arrive with the
 //! ports that produce them rather than as uninhabited placeholders.
 
-use crate::types::{
-    Address,
-    Bytes32,
-    TxHash,
+use crate::{
+    profile::{
+        DeploymentProfile,
+        UnknownDeploymentProfile,
+    },
+    types::{
+        Address,
+        Bytes32,
+        TxHash,
+    },
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -19,8 +25,12 @@ pub enum CryptoError {
     NotCanonical(Bytes32),
     #[error("ciphertext is malformed")]
     MalformedCiphertext,
+    #[error("key bytes are malformed")]
+    MalformedKey,
     #[error("decryption failed: wrong key or tampered ciphertext")]
     DecryptionFailed,
+    #[error("{actual} public inputs, expected {expected}")]
+    InputCount { expected: usize, actual: usize },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +52,13 @@ pub enum ProverError {
     MalformedProof { expected: usize, actual: usize },
     #[error("proving backend failed")]
     Backend(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
+    #[error("no prover adapter for {0:?} in this build")]
+    NoAdapter(crate::ports::prover::ProofSystem),
+    #[error("the prover proves in {prover:?}, the profile names {profile:?}")]
+    WrongProofSystem {
+        prover: crate::ports::prover::ProofSystem,
+        profile: crate::ports::prover::ProofSystem,
+    },
 }
 
 /// Produced by `ports::merkle::MerkleStore` adapters (`adapters::commitment_tree`,
@@ -59,6 +76,8 @@ pub enum MerkleError {
     AttesterNotFound(Address),
     #[error("attester revocation tree is at capacity")]
     RevocationTreeFull,
+    #[error("tree holds its cap of {max_leaves} leaves")]
+    TreeFull { max_leaves: u64 },
     #[error("merkle tree storage backend failed")]
     Storage(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
 }
@@ -81,4 +100,10 @@ pub enum ChainError {
         "replaying attester registry events produced an inconsistent revocation tree"
     )]
     ReplayInconsistent(#[source] MerkleError),
+    #[error("block {block}, which a read was pinned to, is no longer canonical")]
+    Reorged { block: u64 },
+    #[error("the pool names a deployment profile this build does not know")]
+    UnknownDeploymentProfile(#[from] UnknownDeploymentProfile),
+    #[error("the pool is deployed under {0:?}, not the client's profile")]
+    WrongDeploymentProfile(DeploymentProfile),
 }

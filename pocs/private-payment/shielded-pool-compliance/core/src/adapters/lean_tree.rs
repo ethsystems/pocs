@@ -22,6 +22,7 @@ use crate::{
         MerkleStore,
         PathStep,
         Side,
+        TreeCap,
     },
     types::Bytes32,
 };
@@ -108,6 +109,7 @@ pub fn flatten_proof<const N: usize, const D: usize>(
 /// value would push past the 1 MiB wasm stack.
 pub struct LeanTree<const D: usize> {
     scheme: HashScheme,
+    cap: TreeCap,
     tree: Mutex<Box<LeanIMT<NodeHasher, 2, D>>>,
     leaves: Mutex<Vec<RotorHash>>,
 }
@@ -116,10 +118,12 @@ pub type CommitmentTree = LeanTree<{ crate::MAX_COMMITMENT_TREE_DEPTH as usize }
 pub type AttestationTree = LeanTree<{ crate::MAX_ATTESTATION_TREE_DEPTH as usize }>;
 
 impl<const D: usize> LeanTree<D> {
-    /// An empty tree hashing nodes with `scheme`.
-    pub fn new(scheme: HashScheme) -> Self {
+    /// An empty tree hashing nodes with `scheme` and holding at most what `cap` lets
+    /// it.
+    pub fn new(scheme: HashScheme, cap: TreeCap) -> Self {
         Self {
             scheme,
+            cap,
             tree: Mutex::new(Box::new(LeanIMT::new(NodeHasher(scheme)))),
             leaves: Mutex::new(Vec::new()),
         }
@@ -128,7 +132,7 @@ impl<const D: usize> LeanTree<D> {
 
 impl<const D: usize> Clone for LeanTree<D> {
     fn clone(&self) -> Self {
-        let tree = Self::new(self.scheme);
+        let tree = Self::new(self.scheme, self.cap);
         for leaf in self.leaves.lock().expect("tree lock").iter() {
             tree.insert(Bytes32::from(*leaf))
                 .expect("a leaf the tree took once");
@@ -138,6 +142,10 @@ impl<const D: usize> Clone for LeanTree<D> {
 }
 
 impl<const D: usize> MerkleStore for LeanTree<D> {
+    fn scheme(&self) -> HashScheme {
+        self.scheme
+    }
+
     fn root(&self) -> Option<Bytes32> {
         self.tree
             .lock()
@@ -159,6 +167,10 @@ impl<const D: usize> MerkleStore for LeanTree<D> {
     fn insert(&self, leaf: Bytes32) -> Result<LeafIndex, MerkleError> {
         let mut tree = self.tree.lock().expect("tree lock");
         let index = tree.size();
+        let max_leaves = self.cap.max_leaves(D as u32);
+        if index >= max_leaves {
+            return Err(MerkleError::TreeFull { max_leaves });
+        }
         tree.insert(leaf.into())
             .map_err(|e| MerkleError::Storage(Box::new(e)))?;
         self.leaves.lock().expect("tree lock").push(leaf.into());
@@ -189,7 +201,7 @@ mod tests {
     const SCHEME: HashScheme = HashScheme::PoseidonBn254V1;
 
     fn temp_tree<const D: usize>() -> ((), LeanTree<D>) {
-        ((), LeanTree::new(SCHEME))
+        ((), LeanTree::new(SCHEME, TreeCap::CircuitDepthV1))
     }
 
     fn leaf(n: u8) -> Bytes32 {
@@ -297,6 +309,66 @@ mod tests {
         assert_eq!(tree.insert(leaf(0)).unwrap(), LeafIndex(0));
         assert_eq!(tree.insert(leaf(1)).unwrap(), LeafIndex(1));
         assert_eq!(tree.insert(leaf(2)).unwrap(), LeafIndex(2));
+    }
+
+    /// `TreeCap::CircuitDepthV1` takes the `2^D`-th leaf and refuses the next, as the
+    /// pool and the registry do at `2^32` and `2^20`.
+    #[test]
+    fn circuit_depth_cap_refuses_the_leaf_past_two_to_the_depth() {
+        let tree = LeanTree::<2>::new(SCHEME, TreeCap::CircuitDepthV1);
+        for n in 0..4 {
+            tree.insert(leaf(n)).expect("within the cap");
+        }
+        assert!(matches!(
+            tree.insert(leaf(4)),
+            Err(MerkleError::TreeFull { max_leaves: 4 })
+        ));
+        assert_eq!(tree.size(), 4);
+    }
+
+    #[test]
+    fn tree_caps_match_the_contract_constants() {
+        assert_eq!(
+            TreeCap::CircuitDepthV1.max_leaves(crate::MAX_COMMITMENT_TREE_DEPTH as u32),
+            1 << 32
+        );
+        assert_eq!(
+            TreeCap::CircuitDepthV1.max_leaves(crate::MAX_ATTESTATION_TREE_DEPTH as u32),
+            1 << 20
+        );
+    }
+
+    /// The same LeanIMT rule with `node` (shielded-pool-pq SPEC "Trees"), over leaves
+    /// above the BN254 modulus, which the Keccak tree MUST NOT reject.
+    #[test]
+    fn keccak_root_matches_reference_leanimt_with_high_leaves() {
+        const KECCAK: HashScheme = HashScheme::KeccakPqspV1;
+        let node = |l: Bytes32, r: Bytes32| {
+            crate::hash::spec_keccak(
+                &[&crate::hash::tags::NODE, l.as_ref(), r.as_ref()],
+                96,
+            )
+        };
+        for size in 1..=7u8 {
+            let tree = LeanTree::<10>::new(KECCAK, TreeCap::CircuitDepthV1);
+            let leaves: Vec<Bytes32> =
+                (0..size).map(|i| Bytes32::from([0xf0 | i; 32])).collect();
+            for l in &leaves {
+                tree.insert(*l).expect("insert");
+            }
+            let mut level = leaves;
+            while level.len() > 1 {
+                level = level
+                    .chunks(2)
+                    .map(|pair| match pair {
+                        [l, r] => node(*l, *r),
+                        [promoted] => *promoted,
+                        _ => unreachable!("chunks(2) yields one or two elements"),
+                    })
+                    .collect();
+            }
+            assert_eq!(tree.root(), Some(level[0]), "size = {size}");
+        }
     }
 
     #[test]

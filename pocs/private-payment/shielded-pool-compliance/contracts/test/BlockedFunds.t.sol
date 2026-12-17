@@ -2,13 +2,14 @@
 pragma solidity ^0.8.20;
 
 import {Test} from "forge-std/src/Test.sol";
+import {SchemeProfile} from "./SchemeProfile.sol";
 import {ShieldedPool} from "../src/ShieldedPool.sol";
 import {AttestationRegistry} from "../src/AttestationRegistry.sol";
 import {MockERC20} from "../src/mocks/MockERC20.sol";
 import {MockCompositeVerifier} from "../src/mocks/MockCompositeVerifier.sol";
 import {MockUltraVerifier} from "../src/mocks/MockUltraVerifier.sol";
 
-contract BlockedFundsTest is Test {
+contract BlockedFundsTest is Test, SchemeProfile {
     ShieldedPool public pool;
     AttestationRegistry public registry;
     MockERC20 public token;
@@ -30,9 +31,9 @@ contract BlockedFundsTest is Test {
         vm.warp(1000 * EPOCH_SECONDS);
 
         token = new MockERC20("Test Token", "TT", 6);
-        registry = new AttestationRegistry(EPOCH_SECONDS, 7, 1, address(this), address(this), 2);
-        verifier = new MockCompositeVerifier();
-        ungatedVerifier = new MockUltraVerifier();
+        registry = new AttestationRegistry(EPOCH_SECONDS, 7, 1, address(this), address(this), 2, scheme, treeCap);
+        verifier = new MockCompositeVerifier(proofSystem);
+        ungatedVerifier = new MockUltraVerifier(proofSystem);
 
         pool = new ShieldedPool(
             ShieldedPool.ConstructorParams({
@@ -52,7 +53,11 @@ contract BlockedFundsTest is Test {
                 timelockController: timelockController,
                 guardian: guardian,
                 curator: curator,
-                committee: committee
+                committee: committee,
+                hashScheme: scheme,
+                publicInputEncoding: encoding,
+                proofSystem: proofSystem,
+                deploymentProfile: profile
             })
         );
 

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import {HashScheme} from "../HashScheme.sol";
+import {TreeCap} from "../DeploymentProfile.sol";
+
 /// @title IAttestationRegistry
 /// @notice The surface ShieldedPool reads. The reference is one-directional: the
 ///         pool reads the registry, never the reverse.
@@ -19,4 +22,10 @@ interface IAttestationRegistry {
 
     /// @notice The epoch length this registry was configured with
     function EPOCH_SECONDS() external view returns (uint256);
+
+    /// @notice The hash of the attestation and revocation trees
+    function HASH_SCHEME() external view returns (HashScheme);
+
+    /// @notice The insertion cap of the attestation tree
+    function TREE_CAP() external view returns (TreeCap);
 }

@@ -33,7 +33,10 @@ use alloy::{
     },
 };
 use shielded_pool_compliance_core::{
-    policy::reference::SINGLE_TX_THRESHOLD,
+    policy::{
+        PolicyVersion,
+        reference::SINGLE_TX_THRESHOLD,
+    },
     run::{
         Call,
         Deployment,
@@ -469,6 +472,7 @@ fn upgrade(trace: &Trace<'_>) -> Option<Upgrade> {
                 source_hash: Bytes32::from(
                     arg("policySourceHash").parse::<B256>().expect("a hash").0,
                 ),
+                version: PolicyVersion::V2,
             }
         })
 }

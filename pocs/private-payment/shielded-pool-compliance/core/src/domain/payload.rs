@@ -13,7 +13,11 @@ use num_bigint::BigUint;
 
 use crate::{
     error::CryptoError,
-    hash::HashScheme,
+    hash::{
+        HashScheme,
+        keccak_tagged,
+        tags,
+    },
     types::Bytes32,
 };
 
@@ -62,10 +66,11 @@ pub struct PayloadElement {
 /// The byte layout of `encryptedNotes`. The bytes carry no version of their own, so
 /// both ends of the calldata agree on the format out of band.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum PayloadFormat {
     /// `[u32 element count]` then, per element, `[tag u8][committee_version u64 if
     /// tag == 0x03][ciphertext len u32][ciphertext bytes]`, all integers big-endian.
-    V1,
+    V1 = 1,
 }
 
 /// A gated operation's full `encryptedNotes` payload: one value-note element per
@@ -94,7 +99,7 @@ impl Payload {
 
     fn encode_v1(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&(self.elements.len() as u32).to_be_bytes());
+        out.extend_from_slice(&u32_len(self.elements.len()).to_be_bytes());
         for element in &self.elements {
             out.push(element.kind.tag());
             if let PayloadKind::ComplianceNoteToCommittee { committee_version } =
@@ -102,7 +107,7 @@ impl Payload {
             {
                 out.extend_from_slice(&committee_version.to_be_bytes());
             }
-            out.extend_from_slice(&(element.ciphertext.len() as u32).to_be_bytes());
+            out.extend_from_slice(&u32_len(element.ciphertext.len()).to_be_bytes());
             out.extend_from_slice(&element.ciphertext);
         }
         out
@@ -113,19 +118,10 @@ impl Payload {
     /// this into the public inputs is what stops a relayer from substituting arbitrary
     /// bytes for `encryptedNotes` while the proof still verifies. Under
     /// `PoseidonBn254V1` it is `keccak256(encryptedNotes) mod p`, reduced so the word
-    /// is a field element.
+    /// is a field element. Under `KeccakPqspV1` it is the full `K(TAG_ENC_PAYLOAD ‖
+    /// encryptedNotes)`.
     pub fn commitment(&self, scheme: HashScheme) -> Bytes32 {
-        let digest = keccak256(self.encode());
-        match scheme {
-            HashScheme::PoseidonBn254V1 => {
-                let reduced =
-                    BigUint::from_bytes_be(digest.as_slice()) % &*crate::BN254_MODULUS;
-                let mut bytes = [0u8; 32];
-                let reduced_be = reduced.to_bytes_be();
-                bytes[32 - reduced_be.len()..].copy_from_slice(&reduced_be);
-                Bytes32::from(bytes)
-            }
-        }
+        commitment_of_bytes(scheme, &self.encode())
     }
 
     pub fn decode(format: PayloadFormat, bytes: &[u8]) -> Result<Self, CryptoError> {
@@ -159,6 +155,29 @@ impl Payload {
             elements.push(PayloadElement { kind, ciphertext });
         }
         Ok(Self::new(PayloadFormat::V1, elements))
+    }
+}
+
+/// A `V1` length field. Calldata is far below 4 GiB, so a longer list or ciphertext is
+/// a bug, not input.
+fn u32_len(len: usize) -> u32 {
+    u32::try_from(len).expect("a payload length fits the u32 field")
+}
+
+/// [`Payload::commitment`] over raw `encryptedNotes` bytes, as the pool computes it
+/// from calldata it has not parsed.
+pub fn commitment_of_bytes(scheme: HashScheme, encrypted_notes: &[u8]) -> Bytes32 {
+    match scheme {
+        HashScheme::PoseidonBn254V1 => {
+            let digest = keccak256(encrypted_notes);
+            let reduced =
+                BigUint::from_bytes_be(digest.as_slice()) % &*crate::BN254_MODULUS;
+            let mut bytes = [0u8; 32];
+            let reduced_be = reduced.to_bytes_be();
+            bytes[32 - reduced_be.len()..].copy_from_slice(&reduced_be);
+            Bytes32::from(bytes)
+        }
+        HashScheme::KeccakPqspV1 => keccak_tagged(&tags::ENC_PAYLOAD, &[encrypted_notes]),
     }
 }
 
@@ -303,6 +322,17 @@ mod tests {
         assert_eq!(
             hex::encode(payload.commitment(HashScheme::PoseidonBn254V1)),
             "27563c5ad3a8f31273f535a145b9aa435698bd9b5a02906c54db63fb0bd32448"
+        );
+    }
+
+    /// shielded-pool-pq SPEC "Hashes": the full `K(TAG_ENC_PAYLOAD ‖ encryptedNotes)`,
+    /// no reduction.
+    #[test]
+    fn keccak_commitment_is_the_tagged_keccak_of_the_notes() {
+        let payload = Payload::new(FORMAT, vec![]);
+        assert_eq!(
+            payload.commitment(HashScheme::KeccakPqspV1),
+            crate::hash::spec_keccak(&[&tags::ENC_PAYLOAD, &[0u8; 4]], 36)
         );
     }
 

@@ -22,9 +22,16 @@ use shielded_pool_compliance::{
         ProofSystem,
         Prover,
     },
+    profile::Profile,
 };
 
-use super::PROFILE;
+/// Whether each proof request is checked before the prover sees it. This is the
+/// harness's extension point for a crate that includes `tests/common` by path: that
+/// crate turns on its own `harness-request-check` feature and defines, at each test
+/// root, `harness_request_check(&ProofRequest) -> Result<(), E>` with `E:
+/// std::error::Error + Send + Sync + 'static`. `TestProver::prove` then calls it first
+/// and fails with its error. This crate has no such feature, so here it is `false`.
+pub const CHECKS_REQUESTS: bool = cfg!(feature = "harness-request-check");
 
 pub fn use_mock_proofs() -> bool {
     matches!(
@@ -45,12 +52,12 @@ pub enum TestProver {
 }
 
 #[cfg(feature = "test-mocks")]
-fn mock_prover() -> TestProver {
-    TestProver::Mock(MockProver)
+fn mock_prover(profile: Profile) -> TestProver {
+    TestProver::Mock(MockProver(profile.proof_system))
 }
 
 #[cfg(not(feature = "test-mocks"))]
-fn mock_prover() -> TestProver {
+fn mock_prover(_: Profile) -> TestProver {
     panic!(
         "VCCM_USE_MOCK_PROOFS is set but this binary was built without \
          --features test-mocks, so adapters::mock_prover is not compiled in"
@@ -64,27 +71,31 @@ pub fn tool_path(var: &str, home_relative: &str) -> PathBuf {
     }
 }
 
+/// `Err(NoAdapter)` for a proof system this crate has no adapter for (Binius64, whose
+/// adapter lives in the PQ PoC).
 #[cfg(feature = "bb-prover")]
-fn real_prover() -> TestProver {
-    match PROFILE.proof_system {
+fn real_prover(profile: Profile) -> Result<TestProver, ProverError> {
+    match profile.proof_system {
         ProofSystem::UltraHonkV1 => {
             let prover = BbProver::new(
                 tool_path("NARGO_PATH", ".nargo/bin/nargo"),
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")),
             )
             .expect("start the barretenberg backend");
-            TestProver::Real(Box::new(prover))
+            Ok(TestProver::Real(Box::new(prover)))
         }
+        system @ ProofSystem::Binius64R10V1 => Err(ProverError::NoAdapter(system)),
     }
 }
 
 #[cfg(not(feature = "bb-prover"))]
-fn real_prover() -> TestProver {
-    match PROFILE.proof_system {
+fn real_prover(profile: Profile) -> Result<TestProver, ProverError> {
+    match profile.proof_system {
         ProofSystem::UltraHonkV1 => panic!(
             "real UltraHonk proofs need --features bb-prover; set VCCM_USE_MOCK_PROOFS \
              to run on the mock prover"
         ),
+        system @ ProofSystem::Binius64R10V1 => Err(ProverError::NoAdapter(system)),
     }
 }
 
@@ -92,15 +103,27 @@ fn real_prover() -> TestProver {
 /// `circuits/target/witness.gz` whichever circuit it runs, and `BbProver` serializes
 /// that behind its own mutex, so two independent instances in one process would race on
 /// that file. Sharing one also shares the verification-key cache.
-pub fn prover() -> &'static TestProver {
-    static PROVER: OnceLock<TestProver> = OnceLock::new();
-    PROVER.get_or_init(|| {
-        if use_mock_proofs() {
-            mock_prover()
+///
+/// # Panics
+///
+/// Panics if `profile` is not the profile of the first call: the one prover is built
+/// for that profile.
+pub fn prover(profile: Profile) -> &'static TestProver {
+    static PROVER: OnceLock<(Profile, TestProver)> = OnceLock::new();
+    let (built_for, prover) = PROVER.get_or_init(|| {
+        let prover = if use_mock_proofs() {
+            mock_prover(profile)
         } else {
-            real_prover()
-        }
-    })
+            real_prover(profile)
+                .expect("the profile names a proof system with an adapter")
+        };
+        (profile, prover)
+    });
+    assert_eq!(
+        *built_for, profile,
+        "the test process's prover was built for another profile"
+    );
+    prover
 }
 
 // With neither backend the only arm is `Unavailable`, which never reads its inputs.
@@ -109,7 +132,22 @@ pub fn prover() -> &'static TestProver {
     allow(unused_variables)
 )]
 impl Prover for TestProver {
+    fn proof_system(&self) -> ProofSystem {
+        match self {
+            #[cfg(feature = "test-mocks")]
+            Self::Mock(p) => p.proof_system(),
+            #[cfg(feature = "bb-prover")]
+            Self::Real(p) => p.proof_system(),
+            #[cfg(not(any(feature = "test-mocks", feature = "bb-prover")))]
+            Self::Unavailable(never) => match *never {},
+        }
+    }
+
     fn prove(&self, request: &ProofRequest) -> Result<CircuitProof, ProverError> {
+        // The extension point of `CHECKS_REQUESTS`.
+        #[cfg(feature = "harness-request-check")]
+        crate::harness_request_check(request)
+            .map_err(|e| ProverError::Backend(Box::new(e)))?;
         match self {
             #[cfg(feature = "test-mocks")]
             Self::Mock(p) => p.prove(request),

@@ -54,7 +54,7 @@ Code blocks in Noir and Solidity syntax fix names and shapes. They are illustrat
 | `Withdraw` flow | Extended: attestation gate, compliance note advanced, policy evaluated, on-chain destination and public-value checks, plus a second entry point to `blockedFundsAccount` |
 | `Deposit`, `Transfer`, `Withdraw` events | Changed: each gains `complianceCommitment` and `velocityNullifier`. `encryptedNote` becomes a length-prefixed `encryptedNotes` list. A separate `WithdrawBlocked` event carries the ungated path |
 | `setVerifier` | Removed. `setPolicy` becomes the sole writer of the gated verifier pointer |
-| `setAttestationRegistry` | Removed. The pointer becomes immutable |
+| `setAttestationRegistry` | Retained behind the timelock. It refuses a registry without code or of another profile |
 | `addSupportedToken`, `removeSupportedToken`, `supportedTokens` | Removed. The single token is an immutable constructor argument |
 | `removeAttester` | Retained, and paired with `revokedAtEpoch` so de-authorization reaches leaves already issued |
 | Attestation revocation semantics | Changed: a lapsed attestation closes every value-preserving path, leaving the blocked-funds exit |
@@ -106,7 +106,7 @@ Expiry is a lever against a lapsing party. It reaches nothing already issued, so
 
 **Attester revocation.** The registry holds a non-increasing `revokedAtEpoch[attester]`, initialized to `type(uint64).max` and only ever lowered, and publishes these pairs as a Merkle root. A gated circuit proves inclusion of the `(attester, revoked_at)` pair belonging to the leaf it just opened, then asserts `epoch < revoked_at`. Revocation MUST bind through a root. `attester` stays a private witness that the contract cannot use as a mapping key, and the transfer circuit opens three leaves whose attesters may differ, so a single scalar public input would be unbindable to any of them.
 
-**Generation.** Each leaf carries the registry `generation` current at issuance. The registry also publishes `minAcceptedGeneration`, and a gated circuit asserts `generation >= min_accepted_generation`. Leaves of every generation live in one append-only tree, so the root stays monotone and the depth bound belongs to the tree. Raising the minimum retires every older leaf at once, which answers a mass mis-issuance and the depth bound together. Because that retirement is total, raising it MUST sit behind the timelock with a future activation epoch, and the batch call MUST accept a `generation` of either the current value or its successor so the replacement tree is populated before the cutover.
+**Generation.** Each leaf carries the registry `generation` current at issuance. The registry also publishes `minAcceptedGeneration`, and a gated circuit asserts `generation >= min_accepted_generation`. Leaves of every generation live in one append-only tree, so the root stays monotone and the depth bound belongs to the tree. Raising the minimum retires every older leaf at once, which answers a mass mis-issuance. It reclaims no depth: a full tree is answered by a new registry ([Governance](#governance)). Because that retirement is total, raising it MUST sit behind the timelock with a future activation epoch, and the batch call MUST accept a `generation` of either the current value or its successor so the replacement tree is populated before the cutover.
 
 ### Root freshness
 
@@ -255,7 +255,7 @@ assert(STATE_TAG == Poseidon1(STATE_DOMAIN, POLICY_SOURCE_HASH, policy::K));  //
 
 Every gated circuit MUST carry that assertion. A comptime Poseidon global that a toolchain cannot evaluate invites an implementer to paste a precomputed literal, at which point the tag binds neither `K` nor the deployed policy and nothing else detects it. Without the binding, a subject holding `(count, total)` under one slot layout reopens the same leaf under a successor layout that reads the slots in a different order, and its epoch total drops to the old count.
 
-`POLICY_SOURCE_HASH` MUST be a `Poseidon1` image over the canonicalized policy source, so the in-circuit constant and the on-chain `policySourceHash` are equal as field elements.
+`POLICY_SOURCE_HASH` MUST be the image of the canonicalized policy source under the deployment's `HASH_SCHEME`, so the in-circuit constant and the on-chain `policySourceHash` are equal: a `Poseidon1` image compared as a field element under `PoseidonBn254V1`, a tagged Keccak-256 image compared as 32 bytes under `KeccakPqspV1`.
 
 The assertion detects a change to `policy::K`, since a different `K` recomputes a different `STATE_TAG`. It does not by itself detect a change to the policy behind an unchanged `K`. Binding the deployed verifier to the published source is a reproducible verifying-key rebuild from `sourceUri` and `toolchainId`, the values `PolicyQueued` carries.
 
@@ -304,13 +304,14 @@ function addAttestations(
 ) external onlyAttester;
 ```
 
-The registry computes each leaf itself, as `Poseidon1(pubkeyHash, msg.sender, generation, block.timestamp, expiresAt)`, and appends the batch through one root advance. A call accepting precomputed leaves could enforce none of the requirements below. The singular `addAttestation` is removed, since one leaf per call rotates the root many times during a batch and exposes a window in which the eligible set is the prefix that has landed.
+The registry computes each leaf itself, as the `HASH_SCHEME` attestation leaf over `(pubkeyHash, msg.sender, generation, block.timestamp, expiresAt)`, and appends the batch through one root advance. Under `PoseidonBn254V1` the leaf is `Poseidon1(pubkeyHash, msg.sender, generation, block.timestamp, expiresAt)`. Under `KeccakPqspV1` it is the tagged Keccak leaf of the [shielded-pool-pq SPEC](../shielded-pool-pq/SPEC.md#hashes). A call accepting precomputed leaves could enforce none of the requirements below. The singular `addAttestation` is removed, since one leaf per call rotates the root many times during a batch and exposes a window in which the eligible set is the prefix that has landed.
 
-Three requirements govern issuance.
+Four requirements govern issuance.
 
 - **Expiry interval.** `expiresAt` MUST lie in `[ (currentEpoch() + 1) * EPOCH_SECONDS , (currentEpoch() + 1 + MAX_ATTESTATION_EPOCHS + OVERLAP_EPOCHS) * EPOCH_SECONDS )`. The floor keeps the registry from issuing an attestation no circuit accepts. The ceiling keeps expiry working as revocation, since `revokeAttestation` is removed and an unbounded value would satisfy every gated circuit forever. `MAX_ATTESTATION_EPOCHS` is the period length, and at 1 the interval is never empty.
 - **Cohort calendar.** `expiresAt` MUST equal the current period's published calendar value, or, during the period's final `OVERLAP_EPOCHS` epochs, either the current or the next period's value. At most two calendar values are ever accepted. The calendar period MUST NOT exceed `MAX_ATTESTATION_EPOCHS` less `OVERLAP_EPOCHS`, or part of every period falls outside the interval and issuance reverts. A per-batch expiry would let the issuer give one subject a shorter life and read the lapse off-chain.
 - **Generation.** `generation` MUST be the registry's current value or its successor, so the replacement set is populated before a cutover.
+- **Sentinel subjects.** `addAttestations` MUST revert when any subject equals `NO_COUNTERPARTY` or `NO_EXIT`, since the unconditional attestation instances of [TxFacts construction](#txfacts-construction) screen an output owner set to a sentinel only while no sentinel is attested.
 
 **Attester revocation.** `revokedAtEpoch[attester]` is non-increasing, initialized to `type(uint64).max`, and lowered only by governance, which MUST require the new value to be below the current one and at or above `currentEpoch()`. The registry publishes the `(attester, revokedAtEpoch)` pairs as `attesterRevocationRoot` over a structure holding exactly one leaf per attester, which lowering rewrites in place. An append-only structure would leave the superseded pair present, and since the prover selects the path, every subject of a revoked attester would open the stale leaf and pass the comparison forever. `addAttester` MUST insert the attester's initial `type(uint64).max` pair, without which no subject of that attester can satisfy the gadget.
 
@@ -318,7 +319,7 @@ The registry MUST retain a per-attester revocation floor independent of `revoked
 
 The registry's owner powers are `addAttester`, `removeAttester`, lowering `revokedAtEpoch`, and raising `minAcceptedGeneration`. The last two sit behind the timelock. `addAttester` and `removeAttester` change the revocation root, which is exact-current, so each invalidates proofs in flight and a deployment SHOULD batch them with a re-issuance.
 
-`AttestationRegistry` takes `EPOCH_SECONDS` and `MAX_ATTESTATION_EPOCHS` as immutable constructor arguments and computes the epoch itself. A mutual reference between the two contracts would make neither deployable second, so `ShieldedPool` reads the registry's value in its own constructor and reverts on mismatch.
+`AttestationRegistry` takes `EPOCH_SECONDS` and `MAX_ATTESTATION_EPOCHS` as immutable constructor arguments and computes the epoch itself. A mutual reference between the two contracts would make neither deployable second, so `ShieldedPool` reads the registry's value in its constructor and in `setAttestationRegistry`, and reverts on mismatch.
 
 The registry MUST expose:
 
@@ -369,7 +370,7 @@ Any narrowing from a note `amount` to a `TxFacts` value field MUST be an asserti
 | `MAX_ATTESTATION_EPOCHS` | The period length, in epochs | Sets revocation latency, re-issuance load, and registry service life together. A subject onboarded partway through a period receives the remainder of that period. |
 | `OVERLAP_EPOCHS` | Epochs at the end of a period during which the next period's calendar value is also accepted | Bounds how far ahead the Compliance Authority may issue the next cohort. Sized against the authority's worst-case re-issuance outage. MUST be less than `MAX_ATTESTATION_EPOCHS` |
 | Pause ceilings and budget | Guardian limits | One ceiling for the gated paths, a shorter one for the blocked exit, plus a cumulative cap in a rolling window |
-| Attestation tree depth | Leaves the registry can hold in one generation | MUST exceed the leaves the deployment's population and lifetime produce over its service life. Leaves are never reclaimed |
+| Attestation tree depth | Leaves one registry can hold, across every generation | 2^20, the circuits' depth. Leaves are never reclaimed, so a full registry is replaced through `setAttestationRegistry` ([Governance](#governance)) |
 | `singleTxThreshold` | Owner-set flag on public amounts | SHOULD equal the policy's `SINGLE_TX_THRESHOLD` so one withdrawal size flags identically at both layers |
 | `blockedFundsAccount` | Destination of the ungated exit | Constructor argument, MUST revert on 0 |
 | Audit quorum `t` of `n` | Threshold decryption committee | Fixed at setup. See [Audit Channel](#audit-channel) |
@@ -395,9 +396,12 @@ Any narrowing from a note `amount` to a `TxFacts` value field MUST be an asserti
 ```solidity
 uint256 public immutable EPOCH_SECONDS;              // reverts on 0, and on any value above block.timestamp
 address public immutable token;                      // one token per deployment, reverts on 0
-IAttestationRegistry public immutable attestationRegistry;
-ProofSystem public constant PROOF_SYSTEM;            // UltraHonkV1 = 0x01
-DeploymentProfile public constant DEPLOYMENT_PROFILE; // UltraHonkPoseidonV1 = 0x01
+IAttestationRegistry public attestationRegistry;    // timelocked setter of its own
+DeploymentProfile public immutable DEPLOYMENT_PROFILE;      // UltraHonkPoseidonV1 = 0x01, Binius64KeccakV1 = 0x02
+HashScheme public immutable HASH_SCHEME;                    // PoseidonBn254V1 = 0x01, KeccakPqspV1 = 0x02
+PublicInputEncoding public immutable PUBLIC_INPUT_ENCODING; // Bn254FieldV1 = 0x01, Bytes32WordsV1 = 0x02
+ProofSystem public immutable PROOF_SYSTEM;                  // UltraHonkV1 = 0x01, Binius64R10V1 = 0x02
+TreeCap public immutable TREE_CAP;                          // CircuitDepthV1 = 0x01
 function currentEpoch() public view returns (uint256) { return block.timestamp / EPOCH_SECONDS; }
 
 address public activeVerifier;                       // gated circuits
@@ -427,6 +431,7 @@ event PolicyQueued(address verifier, bytes32 policySourceHash, uint256 activatio
 event PolicyActivated(address verifier, bytes32 policySourceHash);
 event PolicyCancelled();
 event UngatedWithdrawVerifierUpdated(address verifier);
+event AttestationRegistryUpdated(address registry);
 event BlockedFundsAccountUpdated(address account);
 event BlockedFundsClaimed(bytes32 indexed nullifier, uint256 amount);
 event SingleTxThresholdUpdated(uint256 value);
@@ -459,23 +464,25 @@ The parent's `Deposit`, `Transfer`, and `Withdraw` events MUST each carry `compl
 
 **Profile codes.** Each versioned enum the contracts expose is one byte. Code `0x00` MUST mean invalid and MUST NOT name a deployment. A new variant MUST take the next unused code, and a code MUST NOT be reassigned. A client SHOULD read `DEPLOYMENT_PROFILE` from the pool and MUST refuse a code it does not know.
 
+The constructor MUST revert unless `HASH_SCHEME`, `PUBLIC_INPUT_ENCODING`, `PROOF_SYSTEM` and `TREE_CAP`, and the registry's `HASH_SCHEME` and `TREE_CAP`, equal the codes `DEPLOYMENT_PROFILE` fixes: profile `0x01` fixes `0x01` for each, and profile `0x02` fixes `0x02` for each except the two tree caps, which both profiles fix to `CircuitDepthV1` (`0x01`). Under `CircuitDepthV1` an operation that would take the commitment tree past 2^32 leaves, or a batch that would take the attestation tree past 2^20, MUST revert before it inserts. A verifier serves proof system `s` when it has code and its `PROOF_SYSTEM()` returns exactly 32 bytes equal to `s`. Under `UltraHonkV1` a verifier with code whose `PROOF_SYSTEM()` call reverts or returns other than 32 bytes also serves `s`, because the `bb`-generated verifiers lack the view. The constructor, for `initialVerifier` and `ungatedWithdrawVerifier`, and `setPolicy` and `setUngatedWithdrawVerifier` of [Governance](#governance) MUST revert on a verifier that does not serve `PROOF_SYSTEM`. The `CompositeVerifier` constructor MUST revert on a slot that does not serve its own `PROOF_SYSTEM`.
+
 **Single token.** The token is immutable, and every operation that carries a `token` public input MUST check it against that immutable. The parent's `supportedTokens` mapping and its two setters are removed, because `withdrawBlocked` gates on the token and one untimelocked removal would close the exit of last resort along with every other path. Dropping the mapping without restoring the equality check would let a depositor mint a note committing to an arbitrary token.
 
 ### Governance
 
-The pool holds an active policy pair and a pending one. `setPolicy(address verifier, bytes32 sourceHash, uint256 activationEpoch, string sourceUri, bytes32 toolchainId)` is owner-only, writes only the pending pair, and MUST reject a `verifier` with no deployed code. It MUST require `activationEpoch > currentEpoch()`, MUST enforce its own activation floor of `ceil(TIMELOCK_DELAY_SECONDS / EPOCH_SECONDS) + 1` epochs ahead of the current one, and MUST require any earlier pending pair whose activation epoch has elapsed to have been promoted. A pending pair that has not reached its activation epoch MAY be overwritten. `cancelPolicy()` discards the pending pair unconditionally, including one whose activation epoch has already elapsed, and stays available to the guardian without the timelock. Both `setPolicy` and `cancelPolicy` MUST stay available while paused, so the review window has a response.
+The pool holds an active policy pair and a pending one. `setPolicy(address verifier, bytes32 sourceHash, uint256 activationEpoch, string sourceUri, bytes32 toolchainId)` is owner-only, writes only the pending pair, and MUST reject a `verifier` with no deployed code. It MUST require `activationEpoch > currentEpoch()`, MUST enforce its own activation floor of `ceil(TIMELOCK_DELAY_SECONDS / EPOCH_SECONDS) + 1` epochs ahead of the current one, and MUST require any earlier pending pair whose activation epoch has elapsed to have been promoted. A pending pair that has not reached its activation epoch MAY be overwritten. `cancelPolicy()` MUST first promote a pending pair whose activation epoch has elapsed, then discard the pending pair, and stays available to the guardian without the timelock. An elapsed pair already governs through `effectivePolicy()`, and proofs may target it, so a cancel MUST NOT revert it. Both `setPolicy` and `cancelPolicy` MUST stay available while paused, so the review window has a response.
 
 Every entry point promotes the pending pair when `pendingVerifier != address(0)` and `currentEpoch() >= policyActivationEpoch`, then clears the pending slots and sets `policyActivationEpoch` to `type(uint256).max`. Without the non-zero guard and the sentinel, the first call after deployment promotes an empty pair. The contract MUST also expose `effectivePolicy()`, applying the same condition without writing, since between an activation epoch's start and its first call the stored hash names the outgoing policy while the incoming one governs.
 
 Selecting the verifier and the source hash as a pair is REQUIRED. A single live hash written at queue time rejects every proof carrying the outgoing circuit's compiled-in value while the outgoing verifier is still routed to, closing all three gated paths for the activation window. Activation at an epoch boundary is REQUIRED because `STATE_TAG` binds the source hash: a mid-epoch swap leaves every live chain unopenable, with its velocity nullifiers already spent. The `verifier` argument is a whole `CompositeVerifier`, since its slots are immutable.
 
-**Policy transparency.** `sourceUri` and `toolchainId` are REQUIRED, and a deployment MUST publish the policy source, `K`, the slot semantics, and the build inputs at queue time. `POLICY_SOURCE_HASH` is a `Poseidon1` image over the canonicalized source, so the in-circuit constant and the stored hash compare as field elements. A keccak256 digest generally exceeds the modulus, leaving the comparison dependent on an unstated reduction. Without a published source and a reproducible build the stored hash is opaque, and the timelock delay bounds nothing, since it is specified against an auditor's recompilation time.
+**Policy transparency.** `sourceUri` and `toolchainId` are REQUIRED, and a deployment MUST publish the policy source, `K`, the slot semantics, and the build inputs at queue time. `POLICY_SOURCE_HASH` is the `HASH_SCHEME` image of the canonicalized source ([State commitment](#state-commitment)), so the in-circuit constant and the stored hash compare exactly. Under `PoseidonBn254V1` a plain keccak256 digest would generally exceed the modulus and leave the comparison to an unstated reduction. Under `KeccakPqspV1` a `Bytes32WordsV1` input holds every 32-byte value. Without a published source and a reproducible build the stored hash is opaque, and the timelock delay bounds nothing, since it is specified against an auditor's recompilation time.
 
-**Timelocked setters.** `setPolicy`, `setBlockedFundsAccount`, `setUngatedWithdrawVerifier`, `rearmGuardian`, and the registry calls that lower `revokedAtEpoch` or raise `minAcceptedGeneration`. Raising `minAcceptedGeneration` retires every older leaf, so it MUST carry a future activation epoch and MUST NOT activate before the replacement generation's first cohort root is recorded. `setPolicy` enforces its activation floor independent of and in addition to the owner's external timelock, so the pool does not rely on the timelock contract alone for the delay.
+**Timelocked setters.** `setPolicy`, `setBlockedFundsAccount`, `setUngatedWithdrawVerifier`, `setAttestationRegistry`, `rearmGuardian`, and the registry calls that lower `revokedAtEpoch` or raise `minAcceptedGeneration`. Raising `minAcceptedGeneration` retires every older leaf, so it MUST carry a future activation epoch and MUST NOT activate before the replacement generation's first cohort root is recorded. `setPolicy` enforces its activation floor independent of and in addition to the owner's external timelock, so the pool does not rely on the timelock contract alone for the delay.
 
 `setSingleTxThreshold` MUST NOT be timelocked, driving only `SizeFlag`. `setBlockedDestination(address, bool)` is curator-only and MUST NOT be timelocked, because [Root freshness](#root-freshness) requires the blocklist to be exact-current. Every call MUST emit `DestinationBlocked`, and a deployment MUST publish how a destination is unblocked.
 
-`attestationRegistry` is immutable. A mutable pointer would let one transaction redirect every attestation proof at a registry the setter controls.
+`setAttestationRegistry(address)` MUST revert on a registry without code or whose `HASH_SCHEME`, `TREE_CAP` or `EPOCH_SECONDS` differ from the pool's, and MUST emit `AttestationRegistryUpdated`. When the attestation tree reaches its 2^20 cap, issuance stops, attestations already issued keep working until they expire, and governance switches the pool to a new registry. From the switch on, `R` reads the new registry, so a proof built against the old registry's roots fails, and each holder re-attests in the new registry, which a deployment SHOULD populate before the switch executes.
 
 **Guardian.** A guardian, separate from the owner and outside the timelock, MAY set either pause, and MAY call `cancelPolicy()`, discarding a queued policy pair immediately and while paused. Each pause expires at its own ceiling, the blocked exit's being shorter. Re-arming after expiry MUST require `rearmGuardian()`, and cumulative pause time MUST be capped by `PAUSE_BUDGET_EPOCHS` within `PAUSE_WINDOW_EPOCHS`, debited for the full requested duration at the time `pause()` is called and never credited back, so lifting a pause early or overlapping it with a later call does not restore budget.
 
@@ -493,10 +500,12 @@ Every check below MUST execute before proof verification, so a forced revert cos
 
 | Operation | Checks |
 |---|---|
-| `deposit` | not paused; canonical public inputs; `token == TOKEN`; `amount != 0`; `epoch == currentEpoch()`; `epoch_seconds == EPOCH_SECONDS`; `policy_source_hash == activePolicySourceHash`; `payloadCommitment == keccak256(encryptedNotes) mod p`; `velocity_nullifier` unspent, then marked; `commitment_root` a known root; `R`; `singleTxThreshold` comparison on `amount` |
-| `transfer` | not paused; canonical public inputs; `epoch == currentEpoch()`; `epoch_seconds == EPOCH_SECONDS`; `policy_source_hash == activePolicySourceHash`; `payloadCommitment == keccak256(encryptedNotes) mod p`; all three nullifiers unspent and pairwise distinct, then marked; `commitment_root` a known root; `R` |
-| `withdraw` | not paused; canonical public inputs; `token == TOKEN`; `amount != 0`; `recipient != address(0)`; `epoch == currentEpoch()`; `epoch_seconds == EPOCH_SECONDS`; `policy_source_hash == activePolicySourceHash`; `payloadCommitment == keccak256(encryptedNotes) mod p`; both nullifiers unspent and pairwise distinct, then marked; `commitment_root` a known root; `R`; `blockedDestination[recipient]` false; `singleTxThreshold` comparison on `amount` |
+| `deposit` | not paused; canonical public inputs; `token == TOKEN`; `amount != 0`; `epoch == currentEpoch()`; `epoch_seconds == EPOCH_SECONDS`; `policy_source_hash == activePolicySourceHash`; `payloadCommitment` equals the `HASH_SCHEME` payload commitment of `encryptedNotes`; `velocity_nullifier` unspent, then marked; `commitment_root` a known root; `R`; `singleTxThreshold` comparison on `amount` |
+| `transfer` | not paused; canonical public inputs; `epoch == currentEpoch()`; `epoch_seconds == EPOCH_SECONDS`; `policy_source_hash == activePolicySourceHash`; `payloadCommitment` equals the `HASH_SCHEME` payload commitment of `encryptedNotes`; all three nullifiers unspent and pairwise distinct, then marked; `commitment_root` a known root; `R` |
+| `withdraw` | not paused; canonical public inputs; `token == TOKEN`; `amount != 0`; `recipient != address(0)`; `epoch == currentEpoch()`; `epoch_seconds == EPOCH_SECONDS`; `policy_source_hash == activePolicySourceHash`; `payloadCommitment` equals the `HASH_SCHEME` payload commitment of `encryptedNotes`; both nullifiers unspent and pairwise distinct, then marked; `commitment_root` a known root; `R`; `blockedDestination[recipient]` false; `singleTxThreshold` comparison on `amount` |
 | `withdrawBlocked` | blocked exit not paused; canonical public inputs; `token == TOKEN`; `amount != 0`; the value-note nullifier unspent, then marked; `commitment_root` a known root; `blockedFundsAccount != address(0)`; credit `blockedBalance[nullifier]` |
+
+The `HASH_SCHEME` payload commitment of `encryptedNotes` is `keccak256(encryptedNotes) mod p` under `PoseidonBn254V1`, and the tagged Keccak image of the [shielded-pool-pq SPEC](../shielded-pool-pq/SPEC.md#hashes) under `KeccakPqspV1`.
 
 The three registry values in `R` are public inputs the contract reads from the registry at execution time. Leaving any of them unchecked makes the corresponding in-circuit assertion a comparison against a prover-chosen value, which turns attester revocation and generation retirement into no-ops.
 
@@ -718,7 +727,7 @@ The quorum MUST exclude the Compliance Authority, which already knows every part
 | Account holder suppressing its own audit record | Chooses the ciphertext, which no circuit constrains | None in-protocol |
 | Third party forging another account's compliance note | Computes a candidate commitment offline | The velocity nullifier at that position belongs to the key holder. Tag placement and slot dedication keep a value note from opening as a compliance note |
 | Party whose attestation has lapsed | Holds valid notes and a valid spending key | The expiry assertion has no satisfying witness, so the gated paths close. The blocked-funds exit remains open |
-| Pool owner | Holds `setPolicy`, `setBlockedFundsAccount`, `setUngatedWithdrawVerifier`, `setSingleTxThreshold`, and the registry's revocation and generation levers | A verifier returning true unconditionally drains the pool; a repointed `blockedFundsAccount` makes the ungated exit a bypass. Mitigated by the timelock, the multi-party owner, and removing the parent's untimelocked `setVerifier`. Events give detection |
+| Pool owner | Holds `setPolicy`, `setBlockedFundsAccount`, `setUngatedWithdrawVerifier`, `setAttestationRegistry`, `setSingleTxThreshold`, and the registry's revocation and generation levers | A verifier returning true unconditionally drains the pool; a repointed `blockedFundsAccount` makes the ungated exit a bypass; a registry the owner controls can admit any subject. Mitigated by the timelock, the multi-party owner, and removing the parent's untimelocked `setVerifier`. `setAttestationRegistry` also refuses a registry without code or whose `HASH_SCHEME`, `TREE_CAP` or `EPOCH_SECONDS` differ from the pool's. Events give detection |
 | Guardian | Pauses the gated paths and the blocked exit, and cancels a queued policy | Bounded by the two ceilings, the rolling-window budget, the `m`-of-`n`, and a timelocked owner action to re-arm. Within one ceiling, a unilateral freeze |
 | Blocklist curator | Sets `blockedDestination` at execution time | Blocks a pending destination on sight, then unblocks it, leaving clean final state |
 | Compromised attester | Issues attestations for keys it controls | `revokedAtEpoch[attester]` invalidates the batch. Registry `generation` retires the tree |

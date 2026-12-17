@@ -21,7 +21,7 @@ const DEPOSIT: u64 = 9_000_000_000;
 async fn a_cohort_issued_inside_the_overlap_window_stays_covered_across_the_boundary() {
     let issue_epoch = base_epoch();
     let stage = Stage::open(issue_epoch).await;
-    let mut alice = TestWallet::new();
+    let mut alice = TestWallet::new(&stage.ctx);
 
     // Period k.
     let first_cohort = enroll(&stage, &[&alice]).await;
@@ -53,7 +53,7 @@ async fn a_cohort_issued_inside_the_overlap_window_stays_covered_across_the_boun
 
     // Period k+1, issued inside period k's overlap window, before period k lapses.
     let minimum = min_cohort_size(&stage.harness, &stage.deployment).await;
-    let subjects = cohort_with(&[alice.owner], minimum.0 as usize);
+    let subjects = cohort_with(&[alice.owner], minimum.0 as usize, stage.profile());
     let authority = Authority::new(minimum);
     let next_cohort = authority
         .build_next_period_cohort(&stage.harness.clock(), subjects, Generation(1))

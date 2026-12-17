@@ -31,9 +31,9 @@ const TO_BOB: u64 = 6_000_000_000;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transfer_spends_two_inputs_at_unequal_leanimt_depths() {
     let stage = Stage::open(base_epoch()).await;
-    let mut alice = TestWallet::new();
-    let bob = TestWallet::new();
-    let mut filler = TestWallet::new();
+    let mut alice = TestWallet::new(&stage.ctx);
+    let bob = TestWallet::new(&stage.ctx);
+    let mut filler = TestWallet::new(&stage.ctx);
     enroll(&stage, &[&alice, &bob, &filler]).await;
     mint_and_approve(
         &stage.harness,
@@ -155,7 +155,7 @@ async fn transfer_spends_two_inputs_at_unequal_leanimt_depths() {
         "alice's two notes sit at different LeanIMT depths and must carry distinct proof lengths"
     );
 
-    let proof = prover()
+    let proof = prover(stage.profile())
         .prove(&built.request)
         .expect("transfer proves at unequal input depths");
     let transfer = ProvedTransfer {

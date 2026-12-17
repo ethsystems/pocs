@@ -73,12 +73,15 @@ use crate::{
     },
     error::ChainError,
     policy::{
+        KnownPolicies,
+        PolicyVersion,
         commit::state_tag,
         reference::ReferencePolicy,
         tag_file,
     },
     ports::{
         chain::{
+            BlockPin,
             ChainReader,
             PolicyPair,
             RegistrySnapshot,
@@ -97,6 +100,7 @@ use crate::{
             AttestationSource,
         },
     },
+    profile::Profile,
     scenario::{
         BASE_EPOCH,
         Move,
@@ -298,12 +302,23 @@ pub struct Deployment {
     pub sanctioned: Address,
 }
 
+/// What a run takes from the pool it plays against, besides its addresses: the
+/// deployment's profile and the policy source hash the pool starts with.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolProfile {
+    pub profile: Profile,
+    pub policy_source_hash: Bytes32,
+}
+
 /// The upgraded policy `set-policy` queues. Its verifiers are built and deployed by the
 /// native shell, which hands them over before the move.
 #[derive(Debug, Clone, Copy)]
 pub struct Upgrade {
     pub verifier: Address,
     pub source_hash: Bytes32,
+    /// The rules the upgraded policy's circuits carry, which the wallets prove under once
+    /// it takes over.
+    pub version: PolicyVersion,
 }
 
 /// A mined, successful transaction.
@@ -465,6 +480,8 @@ impl Ledger {
 /// A scenario in progress. The shell is the only writer, so it holds the run by `&mut`.
 pub struct Run {
     pub(crate) scenario: &'static Scenario,
+    /// The profile of the pool the run plays against.
+    pub(crate) profile: Profile,
     pub(crate) deployment: Deployment,
     rng: ChaCha20Rng,
     pub(crate) recorder: Recorder<'static>,
@@ -488,10 +505,15 @@ pub struct Run {
 impl Run {
     /// A run on a freshly deployed chain; the shell then records its setup with
     /// `onboard` and `fund`.
-    pub fn new(scenario: &'static Scenario, deployment: Deployment) -> Self {
+    pub fn new(
+        scenario: &'static Scenario,
+        deployment: Deployment,
+        pool: PoolProfile,
+    ) -> Self {
         Self::start(
             scenario,
             deployment,
+            pool,
             "pocs/private-payment/shielded-pool-compliance".into(),
         )
     }
@@ -501,25 +523,30 @@ impl Run {
     fn start(
         scenario: &'static Scenario,
         deployment: Deployment,
+        PoolProfile {
+            profile,
+            policy_source_hash,
+        }: PoolProfile,
         poc: trace_recorder::Str<'static>,
     ) -> Self {
         Self {
-            recorder: Recorder::new(header(scenario, &deployment, poc)),
+            recorder: Recorder::new(header(scenario, &deployment, profile, poc)),
             scenario,
+            profile,
             deployment,
             rng: ChaCha20Rng::seed_from_u64(SEED),
             last_id: 0,
             policy: PolicyPair {
                 verifier: types::Address::from([0; 20]),
-                policy_source_hash: initial_policy_source_hash(),
+                policy_source_hash,
             },
             replaced: None,
             upgrade: None,
             chain: Ledger {
                 epoch: Epoch(BASE_EPOCH),
-                attestations: AttestationTree::new(PROFILE.hash),
+                attestations: AttestationTree::new(profile.hash, profile.tree_cap),
                 attested: Vec::new(),
-                revocations: RevocationTree::new(PROFILE.hash),
+                revocations: RevocationTree::new(profile.hash),
                 roots: Vec::new(),
                 spent: BTreeSet::new(),
             },
@@ -527,15 +554,18 @@ impl Run {
                 .iter()
                 .map(|persona| {
                     Wallet::new(
-                        CommitmentTree::new(PROFILE.hash),
-                        AttestationTree::new(PROFILE.hash),
+                        CommitmentTree::new(profile.hash, profile.tree_cap),
+                        AttestationTree::new(profile.hash, profile.tree_cap),
                         WalletKeys {
                             spending_key: persona.spending_key(),
-                            compliance_viewing_key: persona.compliance_viewing_key(),
-                            viewing_key: persona.viewing_key(),
+                            compliance_viewing_key: persona
+                                .compliance_viewing_key(profile),
+                            viewing_key: persona.viewing_key(profile),
                         },
-                        PROFILE,
+                        profile,
+                        KnownPolicies::new([(policy_source_hash, PolicyVersion::V1)]),
                     )
+                    .expect("persona keys and trees fit the run's profile")
                 })
                 .collect(),
             held: Vec::new(),
@@ -557,8 +587,15 @@ impl Run {
             .ok_or_else(|| {
                 ResumeError::UnknownScenario(trace.header.scenario.to_string())
             })?;
-        let mut run =
-            Self::start(scenario, deployment, trace.header.poc.to_string().into());
+        let mut run = Self::start(
+            scenario,
+            deployment,
+            PoolProfile {
+                profile: PROFILE,
+                policy_source_hash: initial_policy_source_hash(),
+            },
+            trace.header.poc.to_string().into(),
+        );
         let setup = || trace.steps.iter().take_while(|s| s.phase == Phase::Setup);
         let bad = |what: &str| ResumeError::Setup(what.to_owned());
         for step in setup() {
@@ -622,6 +659,9 @@ impl Run {
 
     /// Hands over the upgraded policy a later `set-policy` move queues.
     pub fn upgrade(&mut self, upgrade: Upgrade) {
+        for wallet in &mut self.wallets {
+            wallet.know_policy(upgrade.source_hash, upgrade.version);
+        }
         self.upgrade = Some(upgrade);
     }
 
@@ -650,7 +690,7 @@ impl Run {
                 let built = ready(wallet.build_deposit(
                     &view,
                     &view,
-                    &audit(),
+                    &self.audit(),
                     &view,
                     DepositRequest { token, amount },
                     &mut self.rng,
@@ -686,7 +726,7 @@ impl Run {
                 let built = ready(wallet.build_withdraw(
                     &view,
                     &view,
-                    &audit(),
+                    &self.audit(),
                     &view,
                     WithdrawRequest {
                         token,
@@ -874,7 +914,7 @@ impl Run {
         for log in logs {
             let mut chained = |payload: &Bytes, commitment: B256| {
                 self.elements.extend(
-                    Payload::decode(PROFILE.payload, payload)
+                    Payload::decode(self.profile.payload, payload)
                         .expect("the pool emits a well-formed payload")
                         .elements()
                         .iter()
@@ -943,20 +983,22 @@ impl Run {
         let owner = self.wallets[actor].owner_pubkey();
         let mut wallet = self.wallets[actor].clone();
         let view = self.chain.view(policy);
+        let audit = self.audit();
         let rng = &mut self.rng;
+        let profile = self.profile;
         let ballast = OwnedNote {
             note: Note::zero(token, owner, rng),
             leaf_index: LeafIndex(0),
         };
         let output = |persona: &ShieldedPersona, amount: u64| TransferOutput {
-            owner: persona.owner(),
+            owner: persona.owner(profile),
             amount,
-            viewing_pubkey: persona.viewing_key().public_key(),
+            viewing_pubkey: persona.viewing_key(profile).public_key(),
         };
         let built = ready(wallet.build_transfer(
             &view,
             &view,
-            &audit(),
+            &audit,
             &view,
             TransferRequest {
                 token,
@@ -1085,7 +1127,7 @@ impl Run {
         let key = SHIELDED[owner].spending_key();
         self.held.iter().filter(move |held| {
             held.owner == owner
-                && !held.note.nullifier(PROFILE.hash, &key).is_ok_and(|n| {
+                && !held.note.nullifier(self.profile.hash, &key).is_ok_and(|n| {
                     self.chain.spent.contains(&B256::from_slice(n.as_ref()))
                 })
         })
@@ -1101,6 +1143,10 @@ impl Run {
             .ok_or(MoveError::NothingToWithdraw(SHIELDED[owner].label))
     }
 
+    fn audit(&self) -> EciesAuditEncryptor {
+        EciesAuditEncryptor::new(audit_key(self.profile).public_key(), COMMITTEE_VERSION)
+    }
+
     /// Whether a landed call gave `persona` a note of `amount`.
     pub(crate) fn was_given(&self, persona: &str, amount: u64) -> bool {
         self.held
@@ -1109,7 +1155,7 @@ impl Run {
     }
 
     pub(crate) fn persona_of(&self, owner: OwnerPubkey) -> Option<usize> {
-        SHIELDED.iter().position(|p| p.owner() == owner)
+        SHIELDED.iter().position(|p| p.owner(self.profile) == owner)
     }
 
     /// An account's address by trace id.
@@ -1129,14 +1175,16 @@ impl Run {
         &self,
         subject: &ShieldedPersona,
     ) -> Result<crate::auditor::ChainReconstruction, MoveError> {
-        Ok(Auditor::new(audit_key(), PROFILE).reconstruct_chain(
-            state_tag_of(self.policy),
-            COMMITTEE_VERSION,
-            &self.elements,
-            subject.owner(),
-            self.chain.epoch,
-            &self.anchors,
-        )?)
+        Ok(
+            Auditor::new(audit_key(self.profile), self.profile)?.reconstruct_chain(
+                state_tag_of(self.profile, self.policy),
+                COMMITTEE_VERSION,
+                &self.elements,
+                subject.owner(self.profile),
+                self.chain.epoch,
+                &self.anchors,
+            )?,
+        )
     }
 
     pub(crate) fn epoch(&self) -> Epoch {
@@ -1201,9 +1249,11 @@ impl Clock for View<'_> {
 }
 
 impl AttestationSource for View<'_> {
+    /// The ledger holds one state, so `at` changes nothing.
     async fn current_attestation(
         &self,
         owner_pubkey: OwnerPubkey,
+        _at: Option<BlockPin>,
     ) -> Result<Option<AttestationRecord>, ChainError> {
         let Some(index) = self
             .chain
@@ -1243,11 +1293,7 @@ fn ready<T>(future: impl Future<Output = T>) -> T {
     }
 }
 
-fn audit() -> EciesAuditEncryptor {
-    EciesAuditEncryptor::new(audit_key().public_key(), COMMITTEE_VERSION)
-}
-
-/// `POLICY_SOURCE_HASH` as the circuits carry it.
+/// `POLICY_SOURCE_HASH` as this crate's circuits carry it.
 fn initial_policy_source_hash() -> Bytes32 {
     let (source_hash, _) =
         tag_file::parse(include_str!("../../circuits/lib/src/policy_tag.nr"))
@@ -1255,8 +1301,8 @@ fn initial_policy_source_hash() -> Bytes32 {
     source_hash
 }
 
-fn state_tag_of(policy: PolicyPair) -> Bytes32 {
-    state_tag::<ReferencePolicy>(PROFILE.hash, policy.policy_source_hash)
+fn state_tag_of(profile: Profile, policy: PolicyPair) -> Bytes32 {
+    state_tag::<ReferencePolicy>(profile.hash, policy.policy_source_hash)
         .expect("a canonical policy source hash")
 }
 

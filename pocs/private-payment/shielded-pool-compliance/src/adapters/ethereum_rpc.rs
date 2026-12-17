@@ -1,6 +1,8 @@
 //! The real `ChainReader`/`ChainWriter`/`AttestationSource` over `alloy`. One adapter
-//! holds both contract addresses: `ChainReader::registry_values` reads the registry,
-//! everything else reads or writes the pool.
+//! holds both contract addresses, reading the registry's from the pool:
+//! `ChainReader::registry_values`, `ChainReader::snapshot` (and `snapshot_at`) and
+//! `AttestationSource::current_attestation` read the registry, everything else reads or
+//! writes the pool.
 //!
 //! The four write methods' calldata structs mirror `contracts/src/PublicInputs.sol` in
 //! ABI order, proof bytes first, and each write entry point takes exactly one struct.
@@ -28,6 +30,7 @@ use std::{
 
 use alloy::{
     contract::Error as ContractError,
+    eips::BlockId,
     primitives::{
         Address as AlloyAddress,
         B256,
@@ -68,7 +71,9 @@ use crate::{
     hash::HashScheme,
     ports::{
         chain::{
+            BlockPin,
             ChainReader,
+            ChainSnapshot,
             ChainWriter,
             PolicyPair,
             RegistrySnapshot,
@@ -80,7 +85,10 @@ use crate::{
             AttestationSource,
         },
     },
-    profile::Profile,
+    profile::{
+        DeploymentProfile,
+        Profile,
+    },
     types::{
         Address,
         Bytes32,
@@ -157,6 +165,8 @@ sol! {
             bytes32 commitmentRoot;
         }
 
+        function DEPLOYMENT_PROFILE() external view returns (uint8);
+        function attestationRegistry() external view returns (address);
         function currentEpoch() external view returns (uint256);
         function commitmentRoot() external view returns (bytes32);
         function isKnownRoot(bytes32 root) external view returns (bool);
@@ -203,8 +213,8 @@ enum RegistryEvent {
 }
 
 /// Folded registry state: the attester revocation tree, plus every `AttestationAdded`
-/// seen so far in chain order. `addAttestations` calls `_issueOne` once per subject in
-/// calldata order, and `_issueOne` inserts into the append-only LeanIMT at `size` and
+/// seen so far in chain order. `addAttestations` calls `_insertLeaf` once per subject in
+/// calldata order, and `_insertLeaf` inserts into the append-only LeanIMT at `size` and
 /// then emits, one event per insert, with no removal or update of the attestation tree
 /// anywhere in the registry. So the ordinal of an `AttestationAdded` in (block, log
 /// index) order is its leaf position, and `attestations`'s index IS that leaf index.
@@ -293,26 +303,47 @@ pub struct EthereumRpc<P> {
     registry: AlloyAddress,
     profile: Profile,
     registry_engine: Mutex<Engine<RegistryFold>>,
+    /// Held across one registry sync and the fold read after it, so a concurrent read
+    /// pinned to another block cannot move the fold in between.
+    registry_gate: tokio::sync::Mutex<()>,
 }
 
-impl<P> EthereumRpc<P> {
-    /// `profile` must match the deployment at `pool` and `registry`: it fixes how the
-    /// replayed revocation tree hashes and which words the chain may return.
-    pub fn new(
+impl<P: Provider + Clone + Send + Sync + 'static> EthereumRpc<P> {
+    /// Reads the pool's `DEPLOYMENT_PROFILE` and refuses a code this build does not
+    /// know, or one that names another profile than `profile`. `profile` fixes how the
+    /// replayed revocation tree hashes and which words the chain may return, so it
+    /// must be the deployment's own. Reads the registry address from the pool once:
+    /// after `setAttestationRegistry`, construct a new client.
+    pub async fn new(
         provider: P,
         pool: AlloyAddress,
-        registry: AlloyAddress,
         profile: Profile,
-    ) -> Self {
+    ) -> Result<Self, ChainError> {
+        let pool_contract = IShieldedPool::new(pool, provider.clone());
+        let code = pool_contract
+            .DEPLOYMENT_PROFILE()
+            .call()
+            .await
+            .map_err(rpc_err)?;
+        let deployed = DeploymentProfile::try_from(code)?;
+        if deployed.profile() != profile {
+            return Err(ChainError::WrongDeploymentProfile(deployed));
+        }
+        let registry = pool_contract
+            .attestationRegistry()
+            .call()
+            .await
+            .map_err(rpc_err)?;
         let engine = Engine::new(RegistryFold::new(profile.hash), REGISTRY_ENGINE_CONFIG)
             .expect("registry engine config is a fixed, valid power of two");
-        Self {
+        Ok(Self {
             provider,
             pool,
             registry,
             profile,
             registry_engine: Mutex::new(engine),
-        }
+            registry_gate: tokio::sync::Mutex::new(()),
+        })
     }
 }
 
@@ -323,15 +354,13 @@ fn rpc_err(e: ContractError) -> ChainError {
 /// The one checked conversion every `Bytes32 <-> B256/U256/Address` helper below
 /// funnels through: under `Bn254FieldV1` a value at or above the BN254 modulus is
 /// rejected, the Rust twin of the contract's `requireCanonical`, never silently
-/// reduced.
+/// reduced. Under `Bytes32WordsV1` every word passes.
 fn checked_bytes32(
     enc: PublicInputEncoding,
     raw: [u8; 32],
 ) -> Result<Bytes32, ChainError> {
-    let bytes = Bytes32::from(raw);
-    enc.require_canonical(&[bytes])
-        .map_err(ChainError::NonCanonical)?;
-    Ok(bytes)
+    enc.check_bytes32(Bytes32::from(raw))
+        .map_err(ChainError::NonCanonical)
 }
 
 fn bytes32_to_b256(enc: PublicInputEncoding, value: Bytes32) -> Result<B256, ChainError> {
@@ -495,13 +524,104 @@ fn withdraw_blocked_params(
     })
 }
 
-impl<P: Provider + Clone + Send + Sync + 'static> ChainReader for EthereumRpc<P> {
-    fn current_epoch(&self) -> impl Future<Output = Result<Epoch, ChainError>> + Send {
+impl<P: Provider + Clone + Send + Sync + 'static> EthereumRpc<P> {
+    /// `ChainReader::snapshot` at block `block`: the epoch, registry values and
+    /// effective policy as they stood there, not as they stand at the head. Every read
+    /// names the block by hash with `requireCanonical` set (EIP-1898), so a reorg at
+    /// that number fails the read instead of answering from another block, even on a
+    /// node that still holds the orphaned one.
+    pub async fn snapshot_at(&self, block: u64) -> Result<ChainSnapshot, ChainError> {
+        let header = header_at(&self.provider, block).await?.ok_or_else(|| {
+            ChainError::Rpc(Box::new(std::io::Error::other(format!(
+                "block {block} not found"
+            ))))
+        })?;
+        let pin = BlockPin {
+            number: header.number,
+            hash: Bytes32::from(header.hash),
+        };
+        let block = BlockId::hash_canonical(B256::from(header.hash));
+        Ok(ChainSnapshot {
+            block: Some(pin),
+            epoch: self.epoch_at(block).await?,
+            registry: self.registry_values_at(block).await?,
+            policy: self.effective_policy_at(block).await?,
+        })
+    }
+
+    fn epoch_at(
+        &self,
+        block: BlockId,
+    ) -> impl Future<Output = Result<Epoch, ChainError>> + Send {
         let pool = IShieldedPool::new(self.pool, self.provider.clone());
         async move {
-            let epoch = pool.currentEpoch().call().await.map_err(rpc_err)?;
+            let epoch = pool
+                .currentEpoch()
+                .call()
+                .block(block)
+                .await
+                .map_err(rpc_err)?;
             Ok(Epoch(u256_to_u64(epoch)?))
         }
+    }
+
+    fn registry_values_at(
+        &self,
+        block: BlockId,
+    ) -> impl Future<Output = Result<RegistrySnapshot, ChainError>> + Send {
+        let registry = IAttestationRegistry::new(self.registry, self.provider.clone());
+        let enc = self.profile.public_inputs;
+        async move {
+            let attestation_root = registry
+                .attestationRoot()
+                .call()
+                .block(block)
+                .await
+                .map_err(rpc_err)?;
+            let attester_revocation_root = registry
+                .attesterRevocationRoot()
+                .call()
+                .block(block)
+                .await
+                .map_err(rpc_err)?;
+            let min_accepted_generation = registry
+                .minAcceptedGeneration()
+                .call()
+                .block(block)
+                .await
+                .map_err(rpc_err)?;
+            Ok(RegistrySnapshot {
+                attestation_root: b256_to_bytes32(enc, attestation_root)?,
+                attester_revocation_root: b256_to_bytes32(enc, attester_revocation_root)?,
+                min_accepted_generation: u256_to_u64(min_accepted_generation)?,
+            })
+        }
+    }
+
+    fn effective_policy_at(
+        &self,
+        block: BlockId,
+    ) -> impl Future<Output = Result<PolicyPair, ChainError>> + Send {
+        let pool = IShieldedPool::new(self.pool, self.provider.clone());
+        let enc = self.profile.public_inputs;
+        async move {
+            let result = pool
+                .effectivePolicy()
+                .call()
+                .block(block)
+                .await
+                .map_err(rpc_err)?;
+            Ok(PolicyPair {
+                verifier: address_from_alloy(result.verifier),
+                policy_source_hash: b256_to_bytes32(enc, result.sourceHash)?,
+            })
+        }
+    }
+}
+
+impl<P: Provider + Clone + Send + Sync + 'static> ChainReader for EthereumRpc<P> {
+    fn current_epoch(&self) -> impl Future<Output = Result<Epoch, ChainError>> + Send {
+        self.epoch_at(BlockId::latest())
     }
 
     fn commitment_root(
@@ -530,40 +650,24 @@ impl<P: Provider + Clone + Send + Sync + 'static> ChainReader for EthereumRpc<P>
     fn registry_values(
         &self,
     ) -> impl Future<Output = Result<RegistrySnapshot, ChainError>> + Send {
-        let registry = IAttestationRegistry::new(self.registry, self.provider.clone());
-        let enc = self.profile.public_inputs;
-        async move {
-            let attestation_root =
-                registry.attestationRoot().call().await.map_err(rpc_err)?;
-            let attester_revocation_root = registry
-                .attesterRevocationRoot()
-                .call()
-                .await
-                .map_err(rpc_err)?;
-            let min_accepted_generation = registry
-                .minAcceptedGeneration()
-                .call()
-                .await
-                .map_err(rpc_err)?;
-            Ok(RegistrySnapshot {
-                attestation_root: b256_to_bytes32(enc, attestation_root)?,
-                attester_revocation_root: b256_to_bytes32(enc, attester_revocation_root)?,
-                min_accepted_generation: u256_to_u64(min_accepted_generation)?,
-            })
-        }
+        self.registry_values_at(BlockId::latest())
     }
 
     fn effective_policy(
         &self,
     ) -> impl Future<Output = Result<PolicyPair, ChainError>> + Send {
-        let pool = IShieldedPool::new(self.pool, self.provider.clone());
-        let enc = self.profile.public_inputs;
+        self.effective_policy_at(BlockId::latest())
+    }
+
+    /// Reads the block number once and pins all three reads to it.
+    fn snapshot(&self) -> impl Future<Output = Result<ChainSnapshot, ChainError>> + Send {
+        let provider = self.provider.clone();
         async move {
-            let result = pool.effectivePolicy().call().await.map_err(rpc_err)?;
-            Ok(PolicyPair {
-                verifier: address_from_alloy(result.verifier),
-                policy_source_hash: b256_to_bytes32(enc, result.sourceHash)?,
-            })
+            let block = provider
+                .get_block_number()
+                .await
+                .map_err(|e| ChainError::Rpc(Box::new(e)))?;
+            self.snapshot_at(block).await
         }
     }
 
@@ -837,19 +941,23 @@ fn latest_attestation_for_subject(
 
 impl<P: Provider + Clone + Send + Sync + 'static> EthereumRpc<P> {
     /// Fetches every registry event since `cursor` (all of them, from block 0, when
-    /// `None`), pinning `to_block` to one head fetch so a new block cannot straddle and
-    /// split across two batches. When `cursor` is set, also refetches that block's
-    /// header as the batch's boundary, the reorg check `apply_batch` performs even on
-    /// an empty batch.
+    /// `None`) up to block `to`, or up to one head fetch when `to` is `None`, so a new
+    /// block cannot straddle and split across two batches. When `cursor` is set, also
+    /// refetches that block's header as the batch's boundary, the reorg check
+    /// `apply_batch` performs even on an empty batch.
     async fn fetch_registry_batch(
         &self,
         cursor: Option<Position>,
+        to: Option<u64>,
     ) -> Result<Batch<RegistryEvent>, ChainError> {
-        let head = self
-            .provider
-            .get_block_number()
-            .await
-            .map_err(|e| ChainError::Rpc(Box::new(e)))?;
+        let head = match to {
+            Some(to) => to,
+            None => self
+                .provider
+                .get_block_number()
+                .await
+                .map_err(|e| ChainError::Rpc(Box::new(e)))?,
+        };
 
         let boundary = match cursor {
             Some(c) => header_at(&self.provider, c.block).await?,
@@ -873,23 +981,30 @@ impl<P: Provider + Clone + Send + Sync + 'static> EthereumRpc<P> {
         Ok(batch)
     }
 
-    /// Syncs `registry_engine` to the chain tip. Fetches complete before the engine is
-    /// locked; the lock is never held across an `.await`.
+    /// Syncs `registry_engine` to block `to`, or to the chain tip when `to` is `None`.
+    /// A fold already past `to` holds events after it, so it is replayed from block 0.
+    /// Fetches complete before the engine is locked; the lock is never held across an
+    /// `.await`.
     ///
     /// A fold-originated inconsistency (or an engine already halted/poisoned from a
     /// prior call) fails immediately, since corrupt history is deterministic and
     /// retrying reproduces it. Any other rejection (a boundary mismatch, a suspected
     /// fork, an unobserved cursor block) resets the engine and retries once with a full
     /// refetch from block 0; a second failure is a plain RPC error.
-    async fn sync_registry(&self) -> Result<(), ChainError> {
+    async fn sync_registry(&self, to: Option<u64>) -> Result<(), ChainError> {
         let cursor = {
-            let engine = self
+            let mut engine = self
                 .registry_engine
                 .lock()
                 .expect("registry engine lock poisoned");
+            if let (Some(to), Some(cursor)) = (to, engine.cursor())
+                && cursor.block > to
+            {
+                engine.reset(RegistryFold::new(self.profile.hash));
+            }
             engine.cursor()
         };
-        let batch = self.fetch_registry_batch(cursor).await?;
+        let batch = self.fetch_registry_batch(cursor, to).await?;
 
         let result = {
             let mut engine = self
@@ -913,7 +1028,7 @@ impl<P: Provider + Clone + Send + Sync + 'static> EthereumRpc<P> {
                 .expect("registry engine lock poisoned");
             engine.reset(RegistryFold::new(self.profile.hash));
         }
-        let batch = self.fetch_registry_batch(None).await?;
+        let batch = self.fetch_registry_batch(None, to).await?;
         let mut engine = self
             .registry_engine
             .lock()
@@ -926,16 +1041,26 @@ impl<P: Provider + Clone + Send + Sync + 'static> EthereumRpc<P> {
 }
 
 impl<P: Provider + Clone + Send + Sync + 'static> AttestationSource for EthereumRpc<P> {
+    /// Replays the registry up to `at` and confirms `at` is still the canonical block at
+    /// its number, so the record and its revocation proof are the snapshot's.
     async fn current_attestation(
         &self,
         owner_pubkey: OwnerPubkey,
+        at: Option<BlockPin>,
     ) -> Result<Option<AttestationRecord>, ChainError> {
         // `subjectPubkeyHash` is `owner_pubkey` itself, not a further hash of it: the
-        // contract's leaf is `PoseidonT6(subjectPubkeyHash, msg.sender, ...)`, matching
-        // `domain::attestation::AttestationLeaf::hash`.
+        // contract hashes it into the leaf with `msg.sender` and the rest under the
+        // registry's scheme, matching `domain::attestation::AttestationLeaf::hash`.
         let subject =
             bytes32_to_b256(self.profile.public_inputs, owner_pubkey.as_bytes32())?;
-        self.sync_registry().await?;
+        let _gate = self.registry_gate.lock().await;
+        self.sync_registry(at.map(|pin| pin.number)).await?;
+        if let Some(pin) = at {
+            let canonical = header_at(&self.provider, pin.number).await?;
+            if canonical.map(|header| Bytes32::from(header.hash)) != Some(pin.hash) {
+                return Err(ChainError::Reorged { block: pin.number });
+            }
+        }
 
         let engine = self
             .registry_engine

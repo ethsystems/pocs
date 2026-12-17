@@ -9,7 +9,12 @@ use ark_bn254::Fr;
 
 use crate::{
     error::CryptoError,
-    hash::HashScheme,
+    hash::{
+        HashScheme,
+        address_word,
+        keccak_tagged,
+        tags,
+    },
     poseidon::{
         poseidon2,
         poseidon5,
@@ -55,6 +60,16 @@ impl AttestationLeaf {
                 );
                 Ok(Bytes32::from(hash))
             }
+            HashScheme::KeccakPqspV1 => Ok(keccak_tagged(
+                &tags::ATT,
+                &[
+                    self.owner_pubkey.as_bytes32().as_ref(),
+                    &address_word(self.attester),
+                    &self.generation.0.to_le_bytes(),
+                    &self.issued_at.to_le_bytes(),
+                    &self.expires_at.to_le_bytes(),
+                ],
+            )),
         }
     }
 }
@@ -79,6 +94,13 @@ impl AttesterRevocationLeaf {
                 Fr::from(self.attester),
                 Fr::from(self.revoked_at_epoch),
             )),
+            HashScheme::KeccakPqspV1 => keccak_tagged(
+                &tags::REV,
+                &[
+                    &address_word(self.attester),
+                    &self.revoked_at_epoch.to_le_bytes(),
+                ],
+            ),
         }
     }
 }
@@ -157,7 +179,9 @@ mod tests {
     const SCHEME: HashScheme = HashScheme::PoseidonBn254V1;
 
     fn owner() -> OwnerPubkey {
-        SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME)
+        SpendingKey::random(&mut rand::rng())
+            .derive_owner_pubkey(SCHEME)
+            .expect("a canonical key")
     }
 
     #[test]
@@ -212,6 +236,46 @@ mod tests {
             revoked_at_epoch: 5,
         };
         assert_ne!(active.hash(SCHEME), revoked.hash(SCHEME));
+    }
+
+    /// shielded-pool-pq SPEC "Hashes": `att_leaf` (104 bytes) and `rev_leaf` (56
+    /// bytes), addresses as `aw(a)` and integers as `le8`.
+    #[test]
+    fn keccak_leaves_follow_the_spec_preimages() {
+        const KECCAK: HashScheme = HashScheme::KeccakPqspV1;
+        let owner = OwnerPubkey::from_bytes32(Bytes32::from([0xff; 32]));
+        let attester = Address::from([0xaa; 20]);
+        let leaf = AttestationLeaf {
+            owner_pubkey: owner,
+            attester,
+            generation: Generation(3),
+            issued_at: 0x0102_0304_0506_0708,
+            expires_at: u64::MAX - 1,
+        };
+        let aw = Bytes32::from(attester);
+        assert_eq!(
+            leaf.hash(KECCAK).unwrap(),
+            crate::hash::spec_keccak(
+                &[
+                    &tags::ATT,
+                    &[0xff; 32],
+                    aw.as_ref(),
+                    &3u64.to_le_bytes(),
+                    &[8, 7, 6, 5, 4, 3, 2, 1],
+                    &(u64::MAX - 1).to_le_bytes(),
+                ],
+                104,
+            )
+        );
+
+        let rev = AttesterRevocationLeaf {
+            attester,
+            revoked_at_epoch: u64::MAX,
+        };
+        assert_eq!(
+            rev.hash(KECCAK),
+            crate::hash::spec_keccak(&[&tags::REV, aw.as_ref(), &[0xff; 8]], 56)
+        );
     }
 
     /// Pinned against `AttestationRegistry._calendarExpiry`. Epoch 100 with a

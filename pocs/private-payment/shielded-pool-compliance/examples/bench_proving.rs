@@ -74,8 +74,10 @@ use shielded_pool_compliance::{
             LeafIndex,
             MerklePath,
             MerkleStore,
+            TreeCap,
         },
         prover::{
+            Circuit,
             ProofRequest,
             Prover,
         },
@@ -115,9 +117,11 @@ fn new_world() -> World {
     let commitments_dir = tempfile::tempdir().expect("tempdir");
     let attestations_dir = tempfile::tempdir().expect("tempdir");
     let commitments =
-        CommitmentTree::open(SCHEME, commitments_dir.path()).expect("open tree");
+        CommitmentTree::open(SCHEME, TreeCap::CircuitDepthV1, commitments_dir.path())
+            .expect("open tree");
     let attestations =
-        AttestationTree::open(SCHEME, attestations_dir.path()).expect("open tree");
+        AttestationTree::open(SCHEME, TreeCap::CircuitDepthV1, attestations_dir.path())
+            .expect("open tree");
     let mut revocations = RevocationTree::new(SCHEME);
     let attester = Address::from([0xaa; 20]);
     revocations.add_attester(attester).expect("tree has room");
@@ -220,7 +224,9 @@ fn base_compliance_witness(epoch: Epoch, salt_out: Bytes32) -> ComplianceWitness
 fn build_deposit_witness() -> DepositWitness {
     let world = new_world();
     let alice_sk = SpendingKey::random(&mut rand::rng());
-    let alice = alice_sk.derive_owner_pubkey(SCHEME);
+    let alice = alice_sk
+        .derive_owner_pubkey(SCHEME)
+        .expect("a canonical key");
     let (generation, issued_at, expires_at) = (Generation(1), 0u64, u64::MAX);
     let leaf = insert_attestation_leaf(
         &world.attestations,
@@ -245,7 +251,9 @@ fn build_deposit_witness() -> DepositWitness {
 
     let output_note = Note::new(world.token, amount, alice, &mut rand::rng());
     let commitment = output_note.commitment(SCHEME).expect("canonical");
-    let velocity_nullifier = VelocityNullifier::derive(SCHEME, &alice_sk, epoch, seq).0;
+    let velocity_nullifier = VelocityNullifier::derive(SCHEME, &alice_sk, epoch, seq)
+        .expect("a canonical key")
+        .0;
     // `circuits/deposit/src/main.nr` calls `compliance::run(.., tx, amount, 0)`: the
     // deposited amount is the compliance gadget's `amount_out_0`, not 0.
     let facts = Facts {
@@ -293,7 +301,7 @@ fn build_deposit_witness() -> DepositWitness {
     };
     PROFILE
         .public_inputs
-        .require_canonical(&public.ordered())
+        .require_canonical(Circuit::Deposit, &public.ordered())
         .expect("canonical public inputs");
 
     DepositWitness {
@@ -308,8 +316,12 @@ fn build_deposit_witness() -> DepositWitness {
 fn build_transfer_witness() -> TransferWitness {
     let world = new_world();
     let alice_sk = SpendingKey::random(&mut rand::rng());
-    let alice = alice_sk.derive_owner_pubkey(SCHEME);
-    let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
+    let alice = alice_sk
+        .derive_owner_pubkey(SCHEME)
+        .expect("a canonical key");
+    let bob = SpendingKey::random(&mut rand::rng())
+        .derive_owner_pubkey(SCHEME)
+        .expect("a canonical key");
     let (generation, issued_at, expires_at) = (Generation(1), 0u64, u64::MAX);
 
     let alice_leaf = insert_attestation_leaf(
@@ -367,7 +379,9 @@ fn build_transfer_witness() -> TransferWitness {
         output_notes[0].commitment(SCHEME).expect("canonical"),
         output_notes[1].commitment(SCHEME).expect("canonical"),
     ];
-    let velocity_nullifier = VelocityNullifier::derive(SCHEME, &alice_sk, epoch, seq).0;
+    let velocity_nullifier = VelocityNullifier::derive(SCHEME, &alice_sk, epoch, seq)
+        .expect("a canonical key")
+        .0;
     let facts = Facts {
         counterparty: tx.counterparty,
         amount_out,
@@ -415,7 +429,7 @@ fn build_transfer_witness() -> TransferWitness {
     };
     PROFILE
         .public_inputs
-        .require_canonical(&public.ordered())
+        .require_canonical(Circuit::Transfer, &public.ordered())
         .expect("canonical public inputs");
 
     let inputs = [
@@ -463,7 +477,9 @@ fn build_transfer_witness() -> TransferWitness {
 fn build_withdraw_witness() -> WithdrawWitness {
     let world = new_world();
     let alice_sk = SpendingKey::random(&mut rand::rng());
-    let alice = alice_sk.derive_owner_pubkey(SCHEME);
+    let alice = alice_sk
+        .derive_owner_pubkey(SCHEME)
+        .expect("a canonical key");
     let (generation, issued_at, expires_at) = (Generation(1), 0u64, u64::MAX);
     let leaf = insert_attestation_leaf(
         &world.attestations,
@@ -502,7 +518,9 @@ fn build_withdraw_witness() -> WithdrawWitness {
         ReferencePolicy::evaluate(&tx, prev_state, next_state).expect("never blocks");
 
     let nullifier = spent_note.nullifier(SCHEME, &alice_sk).expect("canonical");
-    let velocity_nullifier = VelocityNullifier::derive(SCHEME, &alice_sk, epoch, seq).0;
+    let velocity_nullifier = VelocityNullifier::derive(SCHEME, &alice_sk, epoch, seq)
+        .expect("a canonical key")
+        .0;
     // `circuits/withdraw/src/main.nr` calls `compliance::run(.., tx, amount, 0)`: the
     // withdrawn amount is the compliance gadget's `amount_out_0`, not 0.
     let facts = Facts {
@@ -546,7 +564,7 @@ fn build_withdraw_witness() -> WithdrawWitness {
     };
     PROFILE
         .public_inputs
-        .require_canonical(&public.ordered())
+        .require_canonical(Circuit::Withdraw, &public.ordered())
         .expect("canonical public inputs");
 
     WithdrawWitness {
@@ -562,7 +580,9 @@ fn build_withdraw_witness() -> WithdrawWitness {
 fn build_withdraw_blocked_witness() -> BlockedWithdrawWitness {
     let world = new_world();
     let alice_sk = SpendingKey::random(&mut rand::rng());
-    let alice = alice_sk.derive_owner_pubkey(SCHEME);
+    let alice = alice_sk
+        .derive_owner_pubkey(SCHEME)
+        .expect("a canonical key");
 
     let spent_note = Note::new(world.token, 2_500, alice, &mut rand::rng());
     let spent_index = world
@@ -584,7 +604,7 @@ fn build_withdraw_blocked_witness() -> BlockedWithdrawWitness {
     };
     PROFILE
         .public_inputs
-        .require_canonical(&public.ordered())
+        .require_canonical(Circuit::WithdrawBlocked, &public.ordered())
         .expect("canonical public inputs");
 
     BlockedWithdrawWitness {

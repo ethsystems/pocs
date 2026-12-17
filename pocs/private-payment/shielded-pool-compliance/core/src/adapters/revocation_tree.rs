@@ -287,6 +287,44 @@ mod tests {
         assert_eq!(Bytes32::from(node), tree.root());
     }
 
+    /// shielded-pool-pq SPEC "Trees": depth 5 under `node`, empty slot
+    /// `K(TAG_REV ‖ aw(0) ‖ le8(0))`, and a path of exactly 5 siblings.
+    #[test]
+    fn keccak_tree_uses_the_spec_empty_leaf_and_five_siblings() {
+        use crate::hash::{
+            spec_keccak,
+            tags,
+        };
+        const KECCAK: HashScheme = HashScheme::KeccakPqspV1;
+        let node = |l: Bytes32, r: Bytes32| {
+            spec_keccak(&[&tags::NODE, l.as_ref(), r.as_ref()], 96)
+        };
+
+        let empty = spec_keccak(&[&tags::REV, &[0u8; 32], &[0u8; 8]], 56);
+        let mut empty_root = empty;
+        for _ in 0..ATTESTER_TREE_DEPTH {
+            empty_root = node(empty_root, empty_root);
+        }
+        let mut tree = RevocationTree::new(KECCAK);
+        assert_eq!(tree.root(), empty_root);
+
+        tree.add_attester(addr(1)).expect("add");
+        tree.add_attester(addr(2)).expect("add");
+        tree.lower_revocation(addr(2), 9).expect("lower");
+        let proof = tree.proof(addr(2)).expect("proof");
+        assert_eq!(proof.steps().len(), ATTESTER_TREE_DEPTH);
+
+        let aw = Bytes32::from(addr(2));
+        let mut acc = spec_keccak(&[&tags::REV, aw.as_ref(), &9u64.to_le_bytes()], 56);
+        for step in proof.steps() {
+            acc = match step.side {
+                Side::Left => node(acc, step.sibling),
+                Side::Right => node(step.sibling, acc),
+            };
+        }
+        assert_eq!(acc, tree.root());
+    }
+
     #[test]
     fn proof_for_unknown_attester_fails() {
         let tree = RevocationTree::new(SCHEME);

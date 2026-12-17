@@ -2,18 +2,15 @@
 pragma solidity ^0.8.20;
 
 import {Test} from "forge-std/src/Test.sol";
+import {SchemeProfile} from "./SchemeProfile.sol";
 import {ShieldedPool} from "../src/ShieldedPool.sol";
-import {PublicInputs} from "../src/PublicInputs.sol";
-import {ProofSystem, DeploymentProfile} from "../src/DeploymentProfile.sol";
+import {DeploymentProfile} from "../src/DeploymentProfile.sol";
 import {AttestationRegistry} from "../src/AttestationRegistry.sol";
 import {MockERC20} from "../src/mocks/MockERC20.sol";
 import {MockCompositeVerifier} from "../src/mocks/MockCompositeVerifier.sol";
 import {MockUltraVerifier} from "../src/mocks/MockUltraVerifier.sol";
-import {LeanIMT, LeanIMTData} from "@zk-kit/packages/lean-imt/contracts/LeanIMT.sol";
 
-contract ShieldedPoolTest is Test {
-    using LeanIMT for LeanIMTData;
-
+contract ShieldedPoolTest is Test, SchemeProfile {
     ShieldedPool public pool;
     AttestationRegistry public registry;
     MockERC20 public token;
@@ -41,10 +38,10 @@ contract ShieldedPoolTest is Test {
 
         token = new MockERC20("Test Token", "TT", 6);
         registry = new AttestationRegistry(
-            EPOCH_SECONDS, MAX_ATTESTATION_EPOCHS, MIN_COHORT_SIZE, address(this), address(this), 2
+            EPOCH_SECONDS, MAX_ATTESTATION_EPOCHS, MIN_COHORT_SIZE, address(this), address(this), 2, scheme, treeCap
         );
-        verifier = new MockCompositeVerifier();
-        ungatedVerifier = new MockUltraVerifier();
+        verifier = new MockCompositeVerifier(proofSystem);
+        ungatedVerifier = new MockUltraVerifier(proofSystem);
 
         pool = new ShieldedPool(
             ShieldedPool.ConstructorParams({
@@ -64,7 +61,11 @@ contract ShieldedPoolTest is Test {
                 timelockController: timelockController,
                 guardian: guardian,
                 curator: curator,
-                committee: committee
+                committee: committee,
+                hashScheme: scheme,
+                publicInputEncoding: encoding,
+                proofSystem: proofSystem,
+                deploymentProfile: profile
             })
         );
 
@@ -95,7 +96,7 @@ contract ShieldedPoolTest is Test {
             payloadCommitment: bytes32(0),
             encryptedNotes: "notes"
         });
-        p.payloadCommitment = bytes32(uint256(keccak256(p.encryptedNotes)) % PublicInputs.BN254_MODULUS);
+        p.payloadCommitment = _payloadCommitment(p.encryptedNotes);
         return p;
     }
 
@@ -125,7 +126,7 @@ contract ShieldedPoolTest is Test {
             payloadCommitment: bytes32(0),
             encryptedNotes: "notes"
         });
-        p.payloadCommitment = bytes32(uint256(keccak256(p.encryptedNotes)) % PublicInputs.BN254_MODULUS);
+        p.payloadCommitment = _payloadCommitment(p.encryptedNotes);
         return p;
     }
 
@@ -154,17 +155,22 @@ contract ShieldedPoolTest is Test {
             payloadCommitment: bytes32(0),
             encryptedNotes: "notes"
         });
-        p.payloadCommitment = bytes32(uint256(keccak256(p.encryptedNotes)) % PublicInputs.BN254_MODULUS);
+        p.payloadCommitment = _payloadCommitment(p.encryptedNotes);
         return p;
     }
 
     // ========== Deposit ==========
 
+    /// @dev Literal codes, so a renumbered enum fails here: every code of
+    ///      `UltraHonkPoseidonV1` is 1 and every code of `Binius64KeccakV1` is 2, except
+    ///      `TREE_CAP`, which both profiles fix to `CircuitDepthV1` (1).
     function testPoolExposesItsProfileCodes() public view {
-        assertEq(uint8(pool.PROOF_SYSTEM()), uint8(ProofSystem.UltraHonkV1));
-        assertEq(uint8(pool.PROOF_SYSTEM()), 1);
-        assertEq(uint8(pool.DEPLOYMENT_PROFILE()), uint8(DeploymentProfile.UltraHonkPoseidonV1));
-        assertEq(uint8(pool.DEPLOYMENT_PROFILE()), 1);
+        uint8 code = profile == DeploymentProfile.UltraHonkPoseidonV1 ? uint8(1) : uint8(2);
+        assertEq(uint8(pool.DEPLOYMENT_PROFILE()), code);
+        assertEq(uint8(pool.HASH_SCHEME()), code);
+        assertEq(uint8(pool.PUBLIC_INPUT_ENCODING()), code);
+        assertEq(uint8(pool.PROOF_SYSTEM()), code);
+        assertEq(uint8(pool.TREE_CAP()), 1);
     }
 
     function testDepositHappyPath() public {
@@ -180,8 +186,6 @@ contract ShieldedPoolTest is Test {
         assertEq(pool.getCommitmentCount(), 2);
     }
 
-    LeanIMTData private _scratchTree;
-
     function testDepositInsertionOrderIsValueThenCompliance() public {
         bytes32 commitment = bytes32(uint256(11));
         bytes32 complianceOut = bytes32(uint256(12));
@@ -190,10 +194,10 @@ contract ShieldedPoolTest is Test {
         vm.prank(alice);
         pool.deposit(p);
 
-        _scratchTree.insert(uint256(commitment));
-        _scratchTree.insert(uint256(complianceOut));
+        _scratchInsert(uint256(commitment));
+        _scratchInsert(uint256(complianceOut));
 
-        assertEq(pool.commitmentRoot(), bytes32(_scratchTree.root()));
+        assertEq(pool.commitmentRoot(), _scratchRoot());
     }
 
     // Parent spec 2/SHIELDED-POOL 4.4: only the root after an operation's final insert enters the window
@@ -206,8 +210,8 @@ contract ShieldedPoolTest is Test {
         vm.prank(alice);
         pool.deposit(p);
 
-        _scratchTree.insert(uint256(commitment));
-        bytes32 intermediate = bytes32(_scratchTree.root());
+        _scratchInsert(uint256(commitment));
+        bytes32 intermediate = _scratchRoot();
 
         assertFalse(pool.isKnownRoot(intermediate), "intermediate root accepted");
         assertTrue(pool.isKnownRoot(pool.commitmentRoot()), "current root lost");
@@ -218,8 +222,8 @@ contract ShieldedPoolTest is Test {
             _baseDeposit(bytes32(uint256(11)), bytes32(uint256(13)), bytes32(uint256(12)), 500);
         vm.prank(alice);
         pool.deposit(p);
-        _scratchTree.insert(11);
-        _scratchTree.insert(12);
+        _scratchInsert(11);
+        _scratchInsert(12);
         bytes32 before = pool.commitmentRoot();
 
         pool.transfer(
@@ -233,12 +237,12 @@ contract ShieldedPoolTest is Test {
             )
         );
 
-        _scratchTree.insert(23);
-        bytes32 afterOut0 = bytes32(_scratchTree.root());
-        _scratchTree.insert(24);
-        bytes32 afterOut1 = bytes32(_scratchTree.root());
-        _scratchTree.insert(26);
-        assertEq(pool.commitmentRoot(), bytes32(_scratchTree.root()), "scratch tree diverged");
+        _scratchInsert(23);
+        bytes32 afterOut0 = _scratchRoot();
+        _scratchInsert(24);
+        bytes32 afterOut1 = _scratchRoot();
+        _scratchInsert(26);
+        assertEq(pool.commitmentRoot(), _scratchRoot(), "scratch tree diverged");
 
         assertFalse(pool.isKnownRoot(afterOut0), "first intermediate root accepted");
         assertFalse(pool.isKnownRoot(afterOut1), "second intermediate root accepted");
@@ -368,6 +372,16 @@ contract ShieldedPoolTest is Test {
         pool.deposit(p);
     }
 
+    /// @dev The tree size is slot 1, after `AccessControl`'s role mapping.
+    function testDepositPastTwoTo32LeavesReverts() public {
+        vm.store(address(pool), bytes32(uint256(1)), bytes32(uint256(2 ** 32 - 1)));
+        ShieldedPool.DepositParams memory p =
+            _baseDeposit(bytes32(uint256(1)), bytes32(uint256(2)), bytes32(uint256(3)), 500);
+        vm.prank(alice);
+        vm.expectRevert(ShieldedPool.CommitmentTreeFull.selector);
+        pool.deposit(p);
+    }
+
     function testDepositEmitsSizeFlagAboveThreshold() public {
         ShieldedPool.DepositParams memory p =
             _baseDeposit(bytes32(uint256(1)), bytes32(uint256(2)), bytes32(uint256(3)), SINGLE_TX_THRESHOLD + 1);
@@ -394,12 +408,11 @@ contract ShieldedPoolTest is Test {
         assertTrue(pool.nullifiers(bytes32(uint256(25))));
         assertTrue(pool.nullifiers(bytes32(uint256(26))));
 
-        LeanIMTData storage expected = _scratchTree;
-        expected.insert(uint256(out0));
-        expected.insert(uint256(out1));
-        expected.insert(uint256(complianceOut));
+        _scratchInsert(uint256(out0));
+        _scratchInsert(uint256(out1));
+        _scratchInsert(uint256(complianceOut));
 
-        assertEq(pool.commitmentRoot(), bytes32(expected.root()));
+        assertEq(pool.commitmentRoot(), _scratchRoot());
     }
 
     function testTransferRevertsWrongEpoch() public {
@@ -517,9 +530,8 @@ contract ShieldedPoolTest is Test {
         vm.prank(alice);
         pool.withdraw(p);
 
-        LeanIMTData storage expected = _scratchTree;
-        expected.insert(uint256(complianceOut));
-        assertEq(pool.commitmentRoot(), bytes32(expected.root()));
+        _scratchInsert(uint256(complianceOut));
+        assertEq(pool.commitmentRoot(), _scratchRoot());
     }
 
     function testWithdrawTransfersToRecipient() public {
@@ -604,5 +616,41 @@ contract ShieldedPoolTest is Test {
         emit ShieldedPool.SizeFlag(bytes32(uint256(162)), pool.OP_WITHDRAW(), SINGLE_TX_THRESHOLD + 1);
         vm.prank(alice);
         pool.withdraw(p);
+    }
+
+    // ========== Registry switch ==========
+
+    function _attest(AttestationRegistry r, bytes32 subject) internal {
+        r.addAttester(address(this));
+        bytes32[] memory subjects = new bytes32[](1);
+        subjects[0] = subject;
+        uint256 period = r.currentEpoch() / MAX_ATTESTATION_EPOCHS;
+        r.addAttestations(subjects, uint64((period + 1) * MAX_ATTESTATION_EPOCHS * EPOCH_SECONDS), 0);
+    }
+
+    /// @dev A proof built against the outgoing registry's root is refused after the
+    ///      switch, and one built against the new registry passes.
+    function testDepositChecksTheSwitchedRegistry() public {
+        _attest(registry, bytes32(uint256(0x51)));
+        ShieldedPool.DepositParams memory stale =
+            _baseDeposit(bytes32(uint256(1)), bytes32(uint256(2)), bytes32(uint256(3)), 500);
+
+        AttestationRegistry next = new AttestationRegistry(
+            EPOCH_SECONDS, MAX_ATTESTATION_EPOCHS, MIN_COHORT_SIZE, address(this), address(this), 2, scheme, treeCap
+        );
+        _attest(next, bytes32(uint256(0x52)));
+        vm.prank(timelockController);
+        pool.setAttestationRegistry(address(next));
+
+        vm.expectRevert(ShieldedPool.UnknownRoot.selector);
+        vm.prank(alice);
+        pool.deposit(stale);
+
+        registry = next;
+        ShieldedPool.DepositParams memory fresh =
+            _baseDeposit(bytes32(uint256(1)), bytes32(uint256(2)), bytes32(uint256(3)), 500);
+        vm.prank(alice);
+        pool.deposit(fresh);
+        assertEq(pool.getCommitmentCount(), 2);
     }
 }

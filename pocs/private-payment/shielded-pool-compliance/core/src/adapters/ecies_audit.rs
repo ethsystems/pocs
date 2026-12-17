@@ -6,6 +6,7 @@
 use rand::CryptoRng;
 
 use crate::{
+    crypto::encryption::AuditCipher,
     domain::keys::AuditViewingPubkey,
     error::CryptoError,
     ports::audit::AuditEncryptor,
@@ -26,6 +27,10 @@ impl EciesAuditEncryptor {
 }
 
 impl AuditEncryptor for EciesAuditEncryptor {
+    fn cipher(&self) -> AuditCipher {
+        self.pubkey.cipher()
+    }
+
     fn committee_version(&self) -> u64 {
         self.committee_version
     }

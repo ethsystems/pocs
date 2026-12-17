@@ -100,7 +100,10 @@ use shielded_pool_compliance::{
             ungated_withdraw as ungated_idx,
         },
     },
+    error::ProverError,
     policy::{
+        KnownPolicies,
+        PolicyVersion,
         commit::state_tag,
         reference::ReferencePolicy,
     },
@@ -111,6 +114,10 @@ use shielded_pool_compliance::{
             CircuitProof,
             Prover,
         },
+    },
+    profile::{
+        DeploymentProfile,
+        Profile,
     },
     types::{
         Address,
@@ -129,6 +136,7 @@ use shielded_pool_compliance_core::{
     run::{
         Call,
         Deployment as RunDeployment,
+        PoolProfile,
         Prepared,
         Receipt,
         Run,
@@ -143,10 +151,6 @@ use shielded_pool_compliance_core::{
 };
 
 pub mod proof_backend;
-
-/// The deployment every scenario runs against.
-pub use shielded_pool_compliance_core::scenario::PROFILE;
-pub const SCHEME: shielded_pool_compliance::hash::HashScheme = PROFILE.hash;
 
 use proof_backend::{
     prover,
@@ -262,6 +266,7 @@ sol! {
         function blockedDestination(address destination) external view returns (bool);
         function singleTxThreshold() external view returns (uint256);
         function committeeVersion() external view returns (uint64);
+        function DEPLOYMENT_PROFILE() external view returns (uint8);
         function effectivePolicy() external view returns (address verifier, bytes32 sourceHash);
 
         event Deposit(
@@ -454,19 +459,21 @@ impl AnvilHarness {
     /// `console.log` labels. `FOUNDRY_PROFILE=deploy` is required: `forge script`
     /// simulates all of `run()` in one call frame and the stack sums past the default
     /// profile's honest 30M block limit.
-    pub fn deploy_all(&self) -> Deployment {
-        let _guard = FORGE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pub async fn deploy_all(&self) -> Deployment {
+        // The forge lock is released before the first await.
+        let blob = {
+            let _guard = FORGE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let root = project_root();
-        let deployments = root.join("deployments.toml");
-        let original =
-            std::fs::read_to_string(&deployments).expect("read deployments.toml");
+            let root = project_root();
+            let deployments = root.join("deployments.toml");
+            let original =
+                std::fs::read_to_string(&deployments).expect("read deployments.toml");
 
-        let deployer = self.deployer().to_string();
-        let zero = AlloyAddress::ZERO.to_string();
-        let output = Command::new("forge")
+            let deployer = self.deployer().to_string();
+            let zero = AlloyAddress::ZERO.to_string();
+            let output = Command::new("forge")
             .args([
                 "script",
                 "contracts/script/Deploy.s.sol:Deploy",
@@ -498,18 +505,28 @@ impl AnvilHarness {
             .output()
             .expect("forge on PATH");
 
-        // `config.set` rewrites deployments.toml, so restore it before the exit status
-        // can short-circuit this function.
-        std::fs::write(&deployments, &original).expect("restore deployments.toml");
+            // `config.set` rewrites deployments.toml, so restore it before the exit status
+            // can short-circuit this function.
+            std::fs::write(&deployments, &original).expect("restore deployments.toml");
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success(),
-            "forge script failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
-        );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "forge script failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
 
-        let blob = format!("{stdout}\n{stderr}");
+            format!("{stdout}\n{stderr}")
+        };
+        let pool = parse_addr(&blob, "ShieldedPool:");
+        let code = IShieldedPool::new(pool, self.provider(DEPLOYER))
+            .DEPLOYMENT_PROFILE()
+            .call()
+            .await
+            .expect("DEPLOYMENT_PROFILE");
+        let profile = DeploymentProfile::try_from(code)
+            .expect("the pool names a known profile")
+            .profile();
         Deployment {
             token: parse_addr(&blob, "MockERC20:"),
             registry: parse_addr(&blob, "AttestationRegistry:"),
@@ -518,21 +535,22 @@ impl AnvilHarness {
             withdraw_verifier: parse_addr(&blob, "WithdrawVerifier:"),
             withdraw_ungated_verifier: parse_addr(&blob, "WithdrawUngatedVerifier:"),
             composite_verifier: parse_addr(&blob, "CompositeVerifier:"),
-            pool: parse_addr(&blob, "ShieldedPool:"),
+            composite_verifier_v2: find_addr(&blob, "CompositeVerifierV2:"),
+            pool,
+            profile,
         }
     }
 }
 
 #[track_caller]
 fn parse_addr(blob: &str, label: &str) -> AlloyAddress {
-    for line in blob.lines() {
-        if let Some(rest) = line.trim().strip_prefix(label)
-            && let Ok(address) = rest.trim().parse::<AlloyAddress>()
-        {
-            return address;
-        }
-    }
-    panic!("no `{label}` line in forge output:\n{blob}")
+    find_addr(blob, label)
+        .unwrap_or_else(|| panic!("no `{label}` line in forge output:\n{blob}"))
+}
+
+fn find_addr(blob: &str, label: &str) -> Option<AlloyAddress> {
+    blob.lines()
+        .find_map(|line| line.trim().strip_prefix(label)?.trim().parse().ok())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -544,7 +562,11 @@ pub struct Deployment {
     pub withdraw_verifier: AlloyAddress,
     pub withdraw_ungated_verifier: AlloyAddress,
     pub composite_verifier: AlloyAddress,
+    /// The policy v2 composite, when the deploy script deploys one for a later `setPolicy`.
+    pub composite_verifier_v2: Option<AlloyAddress>,
     pub pool: AlloyAddress,
+    /// The profile of the deployed pool, read from its `DEPLOYMENT_PROFILE`.
+    pub profile: Profile,
 }
 
 #[derive(Clone)]
@@ -564,6 +586,9 @@ pub struct Ctx {
     pub clock: HarnessClock,
     pub committee_version: u64,
     pub state_tag: Bytes32,
+    pub profile: Profile,
+    /// The policy source hash the pool started with.
+    pub policy_source_hash: Bytes32,
 }
 
 impl Ctx {
@@ -586,20 +611,20 @@ impl Ctx {
             .expect("effectivePolicy")
             .sourceHash;
         let source_hash = Bytes32::from(source_hash.0);
-        let tag = state_tag::<ReferencePolicy>(SCHEME, source_hash)
+        let profile = deployment.profile;
+        let tag = state_tag::<ReferencePolicy>(profile.hash, source_hash)
             .expect("policy source hash is canonical");
 
         Self {
-            rpc: EthereumRpc::new(
-                provider,
-                deployment.pool,
-                deployment.registry,
-                PROFILE,
-            ),
+            rpc: EthereumRpc::new(provider, deployment.pool, profile)
+                .await
+                .expect("the pool's DEPLOYMENT_PROFILE is the deployment's profile"),
             audit: EciesAuditEncryptor::new(audit_pubkey, committee_version),
             clock: harness.clock(),
             committee_version,
             state_tag: tag,
+            profile,
+            policy_source_hash: source_hash,
         }
     }
 }
@@ -622,17 +647,23 @@ pub struct TestWallet {
 }
 
 impl TestWallet {
-    pub fn new() -> Self {
+    /// A wallet for `ctx`'s pool, knowing the policy the pool started with as v1.
+    pub fn new(ctx: &Ctx) -> Self {
         let rng = &mut rand::rng();
+        let profile = ctx.profile;
         Self::with_keys(
+            profile,
+            KnownPolicies::new([(ctx.policy_source_hash, PolicyVersion::V1)]),
             "unnamed",
             SpendingKey::random(rng),
-            ViewingKey::random(PROFILE.note_cipher, rng),
-            ComplianceViewingKey::random(PROFILE.note_cipher, rng),
+            ViewingKey::random(profile.note_cipher, rng),
+            ComplianceViewingKey::random(profile.note_cipher, rng),
         )
     }
 
     fn with_keys(
+        profile: Profile,
+        policies: KnownPolicies,
         persona: &'static str,
         spending_key: SpendingKey,
         viewing_key: ViewingKey,
@@ -640,11 +671,18 @@ impl TestWallet {
     ) -> Self {
         let commitments_dir = tempfile::tempdir().expect("tempdir");
         let attestations_dir = tempfile::tempdir().expect("tempdir");
-        let commitments = CommitmentTree::open(SCHEME, commitments_dir.path())
-            .expect("open commitment tree");
-        let attestations = AttestationTree::open(SCHEME, attestations_dir.path())
-            .expect("open attestation tree");
-        let owner = spending_key.derive_owner_pubkey(SCHEME);
+        let commitments =
+            CommitmentTree::open(profile.hash, profile.tree_cap, commitments_dir.path())
+                .expect("open commitment tree");
+        let attestations = AttestationTree::open(
+            profile.hash,
+            profile.tree_cap,
+            attestations_dir.path(),
+        )
+        .expect("open attestation tree");
+        let owner = spending_key
+            .derive_owner_pubkey(profile.hash)
+            .expect("a canonical key");
         let viewing_pubkey = viewing_key.public_key();
 
         Self {
@@ -659,8 +697,10 @@ impl TestWallet {
                     compliance_viewing_key,
                     viewing_key,
                 },
-                PROFILE,
-            ),
+                profile,
+                policies,
+            )
+            .expect("keys and trees fit the profile"),
             spending_key,
             owner,
             viewing_pubkey,
@@ -684,12 +724,6 @@ impl TestWallet {
                 .observe_attestation(*leaf)
                 .expect("observe attestation");
         }
-    }
-}
-
-impl Default for TestWallet {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -955,7 +989,7 @@ pub async fn prove_deposit(
         .await?;
     Ok(ProvedDeposit {
         actor: subject.persona,
-        proof: prover().prove(&built.request)?,
+        proof: prover(ctx.profile).prove(&built.request)?,
         payload: built.payload,
         note: built.note,
         output_index: built.output_index,
@@ -980,7 +1014,7 @@ pub async fn prove_transfer(
         .await?;
     Ok(ProvedTransfer {
         actor: subject.persona,
-        proof: prover().prove(&built.request)?,
+        proof: prover(ctx.profile).prove(&built.request)?,
         payload: built.payload,
         outputs: built.outputs,
         output_indices: built.output_indices,
@@ -1005,7 +1039,7 @@ pub async fn prove_withdraw(
         .await?;
     Ok(ProvedWithdraw {
         actor: subject.persona,
-        proof: prover().prove(&built.request)?,
+        proof: prover(ctx.profile).prove(&built.request)?,
         payload: built.payload,
     })
 }
@@ -1021,7 +1055,7 @@ pub async fn prove_withdraw_blocked(
         .await?;
     Ok(ProvedBlockedWithdraw {
         actor: subject.persona,
-        proof: prover().prove(&built.request)?,
+        proof: prover(ctx.profile).prove(&built.request)?,
     })
 }
 
@@ -1288,7 +1322,7 @@ pub async fn observed_payload_elements(
     blobs
         .into_iter()
         .flat_map(|(_, bytes)| {
-            Payload::decode(PROFILE.payload, &bytes)
+            Payload::decode(deployment.profile.payload, &bytes)
                 .expect("pool emitted a well-formed payload")
                 .elements()
                 .to_vec()
@@ -1379,11 +1413,19 @@ fn address_input(value: Bytes32) -> AlloyAddress {
 /// shape rather than a formality.
 ///
 /// The padding keys come from a fixed seed, so a traced cohort is the same on every run.
-pub fn cohort_with(members: &[OwnerPubkey], size: usize) -> Vec<OwnerPubkey> {
+pub fn cohort_with(
+    members: &[OwnerPubkey],
+    size: usize,
+    profile: Profile,
+) -> Vec<OwnerPubkey> {
     let rng = &mut ChaCha20Rng::seed_from_u64(0xc0407);
     let mut subjects: Vec<OwnerPubkey> = members.to_vec();
     while subjects.len() < size {
-        subjects.push(SpendingKey::random(rng).derive_owner_pubkey(SCHEME));
+        subjects.push(
+            SpendingKey::random(rng)
+                .derive_owner_pubkey(profile.hash)
+                .expect("a canonical key"),
+        );
     }
     subjects
 }
@@ -1400,10 +1442,10 @@ impl Stage {
     pub async fn open(epoch: u64) -> Self {
         let harness = AnvilHarness::start().await;
         harness.warp_to_epoch(epoch).await;
-        let deployment = harness.deploy_all();
+        let deployment = harness.deploy_all().await;
         harness.sync_clock().await;
 
-        let audit_key = audit_key();
+        let audit_key = audit_key(deployment.profile);
         let ctx = Ctx::new(&harness, &deployment, audit_key.public_key()).await;
         Self {
             harness,
@@ -1417,6 +1459,10 @@ impl Stage {
         self.harness.current_epoch()
     }
 
+    pub fn profile(&self) -> Profile {
+        self.deployment.profile
+    }
+
     pub fn token(&self) -> Address {
         to_crate_address(self.deployment.token)
     }
@@ -1427,7 +1473,7 @@ impl Stage {
 pub async fn enroll(stage: &Stage, wallets: &[&TestWallet]) -> Cohort {
     let minimum = min_cohort_size(&stage.harness, &stage.deployment).await;
     let members: Vec<OwnerPubkey> = wallets.iter().map(|w| w.owner).collect();
-    let subjects = cohort_with(&members, minimum.0 as usize);
+    let subjects = cohort_with(&members, minimum.0 as usize, stage.profile());
     let cohort =
         issue_cohort(&stage.harness, &stage.deployment, subjects, Generation(1)).await;
 
@@ -1444,7 +1490,7 @@ impl Stage {
     pub async fn play(&self, scenario: &'static Scenario) -> Run {
         let mut run = self.setup(scenario).await;
         for step in scenario.moves {
-            self.step(&mut run, step, prover()).await;
+            self.step(&mut run, step, prover(self.profile())).await;
         }
         run
     }
@@ -1453,15 +1499,22 @@ impl Stage {
     /// records both into a new run.
     pub async fn setup(&self, scenario: &'static Scenario) -> Run {
         let (harness, deployment) = (&self.harness, &self.deployment);
-        let mut run = Run::new(scenario, self.run_deployment());
+        let mut run = Run::new(
+            scenario,
+            self.run_deployment(),
+            PoolProfile {
+                profile: self.profile(),
+                policy_source_hash: self.ctx.policy_source_hash,
+            },
+        );
 
         add_attester(harness, deployment).await;
         let minimum = min_cohort_size(harness, deployment).await;
         let members = [
-            shielded_pool_compliance_core::scenario::ALICE.owner(),
-            shielded_pool_compliance_core::scenario::BOB.owner(),
+            shielded_pool_compliance_core::scenario::ALICE.owner(self.profile()),
+            shielded_pool_compliance_core::scenario::BOB.owner(self.profile()),
         ];
-        let subjects = cohort_with(&members, minimum.0 as usize);
+        let subjects = cohort_with(&members, minimum.0 as usize, self.profile());
         let cohort = build_cohort(harness, deployment, subjects, Generation(1)).await;
         let attested = submit_cohort(harness, deployment, &cohort)
             .await
@@ -1490,11 +1543,20 @@ impl Stage {
     }
 
     /// Proves and sends one move with `prover`, and records its receipt or its refusal.
-    /// A landed `set-policy` moves the chain to the activation epoch.
+    /// A landed `set-policy` moves the chain to the activation epoch. Refuses a prover
+    /// of another proof system than the deployment's before it proves.
     pub async fn step(&self, run: &mut Run, step: &Move<'_>, prover: &dyn Prover) {
         let call = match run.prepare(step).expect("the move prepares") {
             Prepared::Prove(request) => {
-                let proof = prover.prove(request).expect("the witness proves");
+                let profile = self.profile().proof_system;
+                let proof = match prover.proof_system() {
+                    system if system != profile => Err(ProverError::WrongProofSystem {
+                        prover: system,
+                        profile,
+                    }),
+                    _ => prover.prove(request),
+                }
+                .expect("the witness proves");
                 run.call(&proof.proof).expect("a prepared move")
             }
             Prepared::Send(call) => call,

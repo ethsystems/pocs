@@ -1,4 +1,7 @@
-use crate::error::CryptoError;
+use crate::{
+    crypto::encryption::AuditCipher,
+    error::CryptoError,
+};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -19,4 +22,6 @@ pub enum Error {
         "payload element {index} claims the current committee version but does not decrypt"
     )]
     UndecryptableElement { index: usize },
+    #[error("the audit key is not a {0:?} key")]
+    WrongKeyCipher(AuditCipher),
 }

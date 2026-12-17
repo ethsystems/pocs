@@ -45,6 +45,7 @@ use shielded_pool_compliance::{
     ports::{
         audit::AuditEncryptor,
         chain::{
+            BlockPin,
             ChainReader,
             PolicyPair,
             RegistrySnapshot,
@@ -53,6 +54,7 @@ use shielded_pool_compliance::{
         merkle::{
             LeafIndex,
             MerkleStore,
+            TreeCap,
         },
         prover::{
             CircuitProof,
@@ -128,6 +130,9 @@ impl ChainReader for FakeChain {
 
 struct FakeAudit(AuditViewingPubkey);
 impl AuditEncryptor for FakeAudit {
+    fn cipher(&self) -> shielded_pool_compliance_core::crypto::encryption::AuditCipher {
+        self.0.cipher()
+    }
     fn committee_version(&self) -> u64 {
         1
     }
@@ -146,6 +151,7 @@ impl AttestationSource for FakeAttestations {
     fn current_attestation(
         &self,
         owner: OwnerPubkey,
+        _at: Option<BlockPin>,
     ) -> impl Future<Output = Result<Option<AttestationRecord>, ChainError>> + Send {
         let found = self
             .0
@@ -209,17 +215,24 @@ async fn main() -> ExitCode {
     let home = std::env::var("HOME").expect("HOME");
     let commitments_dir = tempfile::tempdir().expect("tempdir");
     let attestations_dir = tempfile::tempdir().expect("tempdir");
-    let commitments = CommitmentTree::open(SCHEME, commitments_dir.path()).expect("open");
+    let commitments =
+        CommitmentTree::open(SCHEME, TreeCap::CircuitDepthV1, commitments_dir.path())
+            .expect("open");
     let attestations =
-        AttestationTree::open(SCHEME, attestations_dir.path()).expect("open");
+        AttestationTree::open(SCHEME, TreeCap::CircuitDepthV1, attestations_dir.path())
+            .expect("open");
 
     let mut revocations = RevocationTree::new(SCHEME);
     let attester = Address::from([0xaa; 20]);
     revocations.add_attester(attester).expect("room");
 
     let alice_sk = SpendingKey::random(&mut rand::rng());
-    let alice = alice_sk.derive_owner_pubkey(SCHEME);
-    let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
+    let alice = alice_sk
+        .derive_owner_pubkey(SCHEME)
+        .expect("a canonical key");
+    let bob = SpendingKey::random(&mut rand::rng())
+        .derive_owner_pubkey(SCHEME)
+        .expect("a canonical key");
 
     let alice_rec = register(&attestations, &revocations, alice, attester);
     let bob_rec = register(&attestations, &revocations, bob, attester);
@@ -258,7 +271,12 @@ async fn main() -> ExitCode {
             viewing_key: ViewingKey::random(PROFILE.note_cipher, &mut rand::rng()),
         },
         PROFILE,
-    );
+        shielded_pool_compliance::policy::KnownPolicies::new([(
+            source_hash,
+            shielded_pool_compliance::policy::PolicyVersion::V1,
+        )]),
+    )
+    .expect("keys and trees fit the profile");
 
     let prover = match BbProver::new(
         PathBuf::from(&home).join(".nargo/bin/nargo"),

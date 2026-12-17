@@ -18,7 +18,11 @@ use crate::{
     CN_TAG,
     VN_TAG,
     error::CryptoError,
-    hash::HashScheme,
+    hash::{
+        HashScheme,
+        keccak_tagged,
+        tags,
+    },
     policy::{
         Policy,
         commit::commit as policy_commit,
@@ -67,6 +71,16 @@ impl Facts {
                 );
                 Ok(Bytes32::from(hash))
             }
+            HashScheme::KeccakPqspV1 => Ok(keccak_tagged(
+                &tags::FACTS,
+                &[
+                    self.counterparty[0].as_ref(),
+                    &self.amount_out[0].to_le_bytes(),
+                    self.counterparty[1].as_ref(),
+                    &self.amount_out[1].to_le_bytes(),
+                    self.exit.as_ref(),
+                ],
+            )),
         }
     }
 }
@@ -103,6 +117,16 @@ impl StateCommitment {
                 );
                 Ok(Bytes32::from(hash))
             }
+            HashScheme::KeccakPqspV1 => Ok(keccak_tagged(
+                &tags::STATE,
+                &[
+                    &self.epoch.0.to_le_bytes(),
+                    &self.seq.0.to_le_bytes(),
+                    commit.as_ref(),
+                    &self.flags.as_u64().to_le_bytes(),
+                    facts.as_ref(),
+                ],
+            )),
         }
     }
 }
@@ -191,6 +215,14 @@ pub fn compliance_commitment(
             let hash = poseidon4(*CN_TAG, owner, state_fr, salt_fr);
             Ok(Bytes32::from(hash))
         }
+        HashScheme::KeccakPqspV1 => Ok(keccak_tagged(
+            &tags::CN,
+            &[
+                owner_pubkey.as_bytes32().as_ref(),
+                state.as_ref(),
+                salt.as_ref(),
+            ],
+        )),
     }
 }
 
@@ -201,18 +233,27 @@ pub fn compliance_commitment(
 pub struct VelocityNullifier(pub Bytes32);
 
 impl VelocityNullifier {
+    /// `MalformedKey` when the key is not a word of `scheme`.
     pub fn derive(
         scheme: HashScheme,
         spending_key: &SpendingKey,
         epoch: Epoch,
         seq: Seq,
-    ) -> Self {
+    ) -> Result<Self, CryptoError> {
         match scheme {
-            HashScheme::PoseidonBn254V1 => Self(Bytes32::from(poseidon4(
+            HashScheme::PoseidonBn254V1 => Ok(Self(Bytes32::from(poseidon4(
                 *VN_TAG,
-                spending_key.field(),
+                spending_key.field()?,
                 Fr::from(epoch.0),
                 Fr::from(seq.0),
+            )))),
+            HashScheme::KeccakPqspV1 => Ok(Self(keccak_tagged(
+                &tags::VN,
+                &[
+                    &spending_key.to_bytes(),
+                    &epoch.0.to_le_bytes(),
+                    &seq.0.to_le_bytes(),
+                ],
             ))),
         }
     }
@@ -226,7 +267,9 @@ mod tests {
     const SCHEME: HashScheme = HashScheme::PoseidonBn254V1;
 
     fn owner() -> OwnerPubkey {
-        SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME)
+        SpendingKey::random(&mut rand::rng())
+            .derive_owner_pubkey(SCHEME)
+            .expect("a canonical key")
     }
 
     fn no_counterparty_facts() -> Facts {
@@ -284,16 +327,103 @@ mod tests {
     #[test]
     fn velocity_nullifier_is_deterministic() {
         let sk = SpendingKey::random(&mut rand::rng());
-        let a = VelocityNullifier::derive(SCHEME, &sk, Epoch(100), Seq(3));
-        let b = VelocityNullifier::derive(SCHEME, &sk, Epoch(100), Seq(3));
+        let a = VelocityNullifier::derive(SCHEME, &sk, Epoch(100), Seq(3))
+            .expect("a canonical key");
+        let b = VelocityNullifier::derive(SCHEME, &sk, Epoch(100), Seq(3))
+            .expect("a canonical key");
         assert_eq!(a, b);
+    }
+
+    /// shielded-pool-pq SPEC "Hashes": `facts` (128 bytes), `state` (104), `cn` (112)
+    /// and `vn` (64), chained through the K = 1 `commit`.
+    #[test]
+    fn keccak_compliance_hashes_follow_the_spec_preimages() {
+        use crate::{
+            hash::spec_keccak,
+            policy::commit::commit,
+        };
+        const KECCAK: HashScheme = HashScheme::KeccakPqspV1;
+
+        let sk = SpendingKey::from_bytes(KECCAK, [0xfe; 32]).expect("any key");
+        let owner = sk
+            .derive_owner_pubkey(KECCAK)
+            .expect("any key under Keccak");
+        let facts = Facts {
+            counterparty: [Bytes32::from([0xc0; 32]), *crate::NO_COUNTERPARTY],
+            amount_out: [700, 1],
+            exit: *crate::NO_EXIT,
+        };
+        let facts_hash = spec_keccak(
+            &[
+                &tags::FACTS,
+                &[0xc0; 32],
+                &700u64.to_le_bytes(),
+                crate::NO_COUNTERPARTY.as_ref(),
+                &1u64.to_le_bytes(),
+                crate::NO_EXIT.as_ref(),
+            ],
+            128,
+        );
+        assert_eq!(facts.hash(KECCAK).unwrap(), facts_hash);
+
+        let note = ComplianceNote::<ReferencePolicy> {
+            owner_pubkey: owner,
+            epoch: Epoch(20_000),
+            seq: Seq(4),
+            salt: Bytes32::from([0x5a; 32]),
+            flags: Flags::FLAG_AGGREGATE,
+            state: [123_456],
+            facts,
+        };
+        let tag = Bytes32::from([0x77; 32]);
+        let commit = commit::<ReferencePolicy>(KECCAK, tag, &note.state).unwrap();
+        let state = spec_keccak(
+            &[
+                &tags::STATE,
+                &20_000u64.to_le_bytes(),
+                &4u64.to_le_bytes(),
+                commit.as_ref(),
+                &2u64.to_le_bytes(),
+                facts_hash.as_ref(),
+            ],
+            104,
+        );
+        assert_eq!(note.state_commitment(KECCAK, tag).unwrap(), state);
+        assert_eq!(
+            note.commitment(KECCAK, tag).unwrap(),
+            spec_keccak(
+                &[
+                    &tags::CN,
+                    owner.as_bytes32().as_ref(),
+                    state.as_ref(),
+                    &[0x5a; 32]
+                ],
+                112,
+            )
+        );
+        assert_eq!(
+            VelocityNullifier::derive(KECCAK, &sk, Epoch(20_000), Seq(4))
+                .expect("any key under Keccak")
+                .0,
+            spec_keccak(
+                &[
+                    &tags::VN,
+                    &[0xfe; 32],
+                    &20_000u64.to_le_bytes(),
+                    &4u64.to_le_bytes(),
+                ],
+                64,
+            )
+        );
     }
 
     #[test]
     fn velocity_nullifier_differs_across_seq() {
         let sk = SpendingKey::random(&mut rand::rng());
-        let a = VelocityNullifier::derive(SCHEME, &sk, Epoch(100), Seq(0));
-        let b = VelocityNullifier::derive(SCHEME, &sk, Epoch(100), Seq(1));
+        let a = VelocityNullifier::derive(SCHEME, &sk, Epoch(100), Seq(0))
+            .expect("a canonical key");
+        let b = VelocityNullifier::derive(SCHEME, &sk, Epoch(100), Seq(1))
+            .expect("a canonical key");
         assert_ne!(a, b);
     }
 }

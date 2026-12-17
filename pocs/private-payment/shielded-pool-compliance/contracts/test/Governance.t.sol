@@ -2,14 +2,16 @@
 pragma solidity ^0.8.20;
 
 import {Test} from "forge-std/src/Test.sol";
+import {SchemeProfile} from "./SchemeProfile.sol";
 import {ShieldedPool} from "../src/ShieldedPool.sol";
 import {AttestationRegistry} from "../src/AttestationRegistry.sol";
+import {HashScheme} from "../src/HashScheme.sol";
 import {MockERC20} from "../src/mocks/MockERC20.sol";
 import {MockCompositeVerifier} from "../src/mocks/MockCompositeVerifier.sol";
 import {MockUltraVerifier} from "../src/mocks/MockUltraVerifier.sol";
 import {IAccessControl} from "@openzeppelin-contracts/access/IAccessControl.sol";
 
-contract GovernanceTest is Test {
+contract GovernanceTest is Test, SchemeProfile {
     ShieldedPool public pool;
     AttestationRegistry public registry;
     MockERC20 public token;
@@ -31,9 +33,9 @@ contract GovernanceTest is Test {
         vm.warp(1000 * EPOCH_SECONDS);
 
         token = new MockERC20("Test Token", "TT", 6);
-        registry = new AttestationRegistry(EPOCH_SECONDS, 7, 1, address(this), address(this), 2);
-        verifier = new MockCompositeVerifier();
-        ungatedVerifier = new MockUltraVerifier();
+        registry = new AttestationRegistry(EPOCH_SECONDS, 7, 1, address(this), address(this), 2, scheme, treeCap);
+        verifier = new MockCompositeVerifier(proofSystem);
+        ungatedVerifier = new MockUltraVerifier(proofSystem);
 
         pool = new ShieldedPool(
             ShieldedPool.ConstructorParams({
@@ -53,7 +55,11 @@ contract GovernanceTest is Test {
                 timelockController: timelockController,
                 guardian: guardian,
                 curator: curator,
-                committee: committee
+                committee: committee,
+                hashScheme: scheme,
+                publicInputEncoding: encoding,
+                proofSystem: proofSystem,
+                deploymentProfile: profile
             })
         );
     }
@@ -79,7 +85,7 @@ contract GovernanceTest is Test {
     }
 
     function testSetPolicyAllowedFromTimelock() public {
-        address newVerifier = address(new MockCompositeVerifier());
+        address newVerifier = address(new MockCompositeVerifier(proofSystem));
         uint256 activationEpoch = pool.currentEpoch() + 3;
         vm.prank(timelockController);
         pool.setPolicy(newVerifier, bytes32(uint256(1)), activationEpoch, "ipfs://x", bytes32(uint256(2)));
@@ -94,7 +100,7 @@ contract GovernanceTest is Test {
     }
 
     function testSetPolicyRevertsActivationNotFuture() public {
-        address newVerifier = address(new MockCompositeVerifier());
+        address newVerifier = address(new MockCompositeVerifier(proofSystem));
         uint256 activationEpoch = pool.currentEpoch();
         vm.expectRevert(ShieldedPool.ActivationNotFuture.selector);
         vm.prank(timelockController);
@@ -102,7 +108,7 @@ contract GovernanceTest is Test {
     }
 
     function testSetPolicyRevertsBelowTimelockFloor() public {
-        address newVerifier = address(new MockCompositeVerifier());
+        address newVerifier = address(new MockCompositeVerifier(proofSystem));
         uint256 activationEpoch = pool.currentEpoch() + 2;
         vm.expectRevert(ShieldedPool.ActivationTooSoon.selector);
         vm.prank(timelockController);
@@ -110,7 +116,7 @@ contract GovernanceTest is Test {
     }
 
     function testSetPolicyAcceptsAtTimelockFloor() public {
-        address newVerifier = address(new MockCompositeVerifier());
+        address newVerifier = address(new MockCompositeVerifier(proofSystem));
         uint256 activationEpoch = pool.currentEpoch() + 3;
         vm.prank(timelockController);
         pool.setPolicy(newVerifier, bytes32(uint256(1)), activationEpoch, "ipfs://x", bytes32(uint256(2)));
@@ -129,7 +135,7 @@ contract GovernanceTest is Test {
         vm.prank(guardian);
         pool.pause(pauseUntil, false);
 
-        address newVerifier = address(new MockCompositeVerifier());
+        address newVerifier = address(new MockCompositeVerifier(proofSystem));
         uint256 activationEpoch = pool.currentEpoch() + 3;
         vm.prank(timelockController);
         pool.setPolicy(newVerifier, bytes32(uint256(1)), activationEpoch, "ipfs://x", bytes32(uint256(2)));
@@ -144,7 +150,7 @@ contract GovernanceTest is Test {
     }
 
     function testCancelPolicyClearsPending() public {
-        address newVerifier = address(new MockCompositeVerifier());
+        address newVerifier = address(new MockCompositeVerifier(proofSystem));
         uint256 activationEpoch = pool.currentEpoch() + 3;
         vm.prank(timelockController);
         pool.setPolicy(newVerifier, bytes32(uint256(1)), activationEpoch, "ipfs://x", bytes32(uint256(2)));
@@ -157,7 +163,7 @@ contract GovernanceTest is Test {
     }
 
     function testCancelPolicyPromotesElapsedPendingBeforeCancelling() public {
-        address newVerifier = address(new MockCompositeVerifier());
+        address newVerifier = address(new MockCompositeVerifier(proofSystem));
         uint256 activationEpoch = pool.currentEpoch() + 3;
         vm.prank(timelockController);
         pool.setPolicy(newVerifier, bytes32(uint256(0x9999)), activationEpoch, "ipfs://x", bytes32(uint256(2)));
@@ -178,7 +184,7 @@ contract GovernanceTest is Test {
     // ========== Activation timing ==========
 
     function testPolicyActivatesOnlyAtActivationEpoch() public {
-        address newVerifier = address(new MockCompositeVerifier());
+        address newVerifier = address(new MockCompositeVerifier(proofSystem));
         uint256 activationEpoch = pool.currentEpoch() + 3;
         vm.prank(timelockController);
         pool.setPolicy(newVerifier, bytes32(uint256(0x9999)), activationEpoch, "ipfs://x", bytes32(uint256(2)));
@@ -197,7 +203,7 @@ contract GovernanceTest is Test {
     }
 
     function testEffectivePolicyReportsIncomingBetweenActivationAndFirstCall() public {
-        address newVerifier = address(new MockCompositeVerifier());
+        address newVerifier = address(new MockCompositeVerifier(proofSystem));
         uint256 activationEpoch = pool.currentEpoch() + 3;
         vm.prank(timelockController);
         pool.setPolicy(newVerifier, bytes32(uint256(0xCAFE)), activationEpoch, "ipfs://x", bytes32(uint256(2)));
@@ -213,8 +219,8 @@ contract GovernanceTest is Test {
     }
 
     function testSetPolicyPromotesElapsedPendingBeforeQueuingNew() public {
-        address firstVerifier = address(new MockCompositeVerifier());
-        address secondVerifier = address(new MockCompositeVerifier());
+        address firstVerifier = address(new MockCompositeVerifier(proofSystem));
+        address secondVerifier = address(new MockCompositeVerifier(proofSystem));
 
         uint256 firstActivation = pool.currentEpoch() + 3;
         vm.prank(timelockController);
@@ -235,7 +241,7 @@ contract GovernanceTest is Test {
     // ========== Other governance setters ==========
 
     function testSetUngatedWithdrawVerifierOnlyAdmin() public {
-        address newVerifier = address(new MockUltraVerifier());
+        address newVerifier = address(new MockUltraVerifier(proofSystem));
 
         vm.expectRevert(
             abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, guardian, bytes32(0))
@@ -252,6 +258,50 @@ contract GovernanceTest is Test {
         vm.expectRevert(ShieldedPool.ZeroAddress.selector);
         vm.prank(timelockController);
         pool.setUngatedWithdrawVerifier(address(0x1234));
+    }
+
+    function _registry(HashScheme hashScheme, uint256 epochSeconds) internal returns (address) {
+        return
+            address(new AttestationRegistry(epochSeconds, 7, 1, address(this), address(this), 2, hashScheme, treeCap));
+    }
+
+    function testSetAttestationRegistryOnlyAdmin() public {
+        address next = _registry(scheme, EPOCH_SECONDS);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, guardian, bytes32(0))
+        );
+        vm.prank(guardian);
+        pool.setAttestationRegistry(next);
+
+        vm.expectEmit(address(pool));
+        emit ShieldedPool.AttestationRegistryUpdated(next);
+        vm.prank(timelockController);
+        pool.setAttestationRegistry(next);
+        assertEq(address(pool.attestationRegistry()), next);
+    }
+
+    function testSetAttestationRegistryRefusesAZeroOrCodelessRegistry() public {
+        vm.startPrank(timelockController);
+        vm.expectRevert(ShieldedPool.ZeroAddress.selector);
+        pool.setAttestationRegistry(address(0));
+        vm.expectRevert(ShieldedPool.ZeroAddress.selector);
+        pool.setAttestationRegistry(address(0x1234));
+        vm.stopPrank();
+    }
+
+    function testSetAttestationRegistryRefusesARegistryOfAnotherProfile() public {
+        HashScheme other = scheme == HashScheme.PoseidonBn254V1 ? HashScheme.KeccakPqspV1 : HashScheme.PoseidonBn254V1;
+        address otherScheme = _registry(other, EPOCH_SECONDS);
+        address otherEpoch = _registry(scheme, EPOCH_SECONDS / 2);
+
+        vm.startPrank(timelockController);
+        vm.expectRevert(ShieldedPool.ProfileMismatch.selector);
+        pool.setAttestationRegistry(otherScheme);
+        vm.expectRevert(ShieldedPool.WrongEpochSeconds.selector);
+        pool.setAttestationRegistry(otherEpoch);
+        vm.stopPrank();
+        assertEq(address(pool.attestationRegistry()), address(registry));
     }
 
     function testSetSingleTxThresholdOnlyCurator() public {
@@ -316,7 +366,11 @@ contract GovernanceTest is Test {
             timelockController: timelockController,
             guardian: guardian,
             curator: curator,
-            committee: committee
+            committee: committee,
+            hashScheme: scheme,
+            publicInputEncoding: encoding,
+            proofSystem: proofSystem,
+            deploymentProfile: profile
         });
     }
 

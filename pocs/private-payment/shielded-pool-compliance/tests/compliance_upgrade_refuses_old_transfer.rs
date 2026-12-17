@@ -1,10 +1,11 @@
 //! Governance swaps the compliance policy for a stricter one. A 15,000
 //! payment that landed under v1 is refused after activation: a proof built under v1
-//! fails `WrongPolicySourceHash`, and the v2 circuit cannot prove it at all. A payment
-//! under the new limit still lands.
+//! fails `WrongPolicySourceHash`, a wallet on v2 refuses to build it at v2's rule, and
+//! the v2 circuit cannot prove it at all. A payment under the new limit still lands.
 //!
-//! v2 is `circuits/upgrade/policy.nr`. The run builds its circuits and verifiers in a
-//! copy of the workspace under `CARGO_TARGET_TMPDIR`, so nothing generated is committed.
+//! v2 is `circuits/upgrade/policy.nr`. With real proofs, the run builds its circuits and
+//! verifiers in a copy of the workspace under `CARGO_TARGET_TMPDIR`, so nothing generated
+//! is committed. On the mock prover, the deployed mock verifiers stand in for v2's.
 #![cfg(feature = "bb-prover")]
 
 mod common;
@@ -28,6 +29,7 @@ use common::{
 };
 use shielded_pool_compliance::{
     adapters::bb_prover::BbProver,
+    error::PolicyError,
     policy::{
         PolicyVersion,
         commit::state_tag,
@@ -37,12 +39,17 @@ use shielded_pool_compliance::{
     },
     ports::{
         chain::ChainReader,
-        prover::Prover,
+        prover::{
+            ProofSystem,
+            Prover,
+        },
     },
     types::Bytes32,
+    wallet,
 };
 use shielded_pool_compliance_core::{
     run::{
+        MoveError,
         Prepared,
         Upgrade,
     },
@@ -53,23 +60,38 @@ use shielded_pool_compliance_core::{
     },
 };
 
+/// The v2 build is this crate's Noir circuits, whose policy tag file is Poseidon.
+const SCHEME: shielded_pool_compliance::hash::HashScheme =
+    shielded_pool_compliance_core::scenario::PROFILE.hash;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_policy_upgrade_refuses_a_payment_the_old_policy_let_through() {
-    if use_mock_proofs() {
-        // The mock prover never evaluates the policy, so v2's hard block would not
-        // fire, and the v2 verifiers this scenario deploys are real.
-        eprintln!("skipped: needs real proofs (VCCM_USE_MOCK_PROOFS is set)");
-        return;
-    }
-    let v2 = tokio::task::spawn_blocking(build_v2)
-        .await
-        .expect("the v2 build does not panic");
+    let v2 = match use_mock_proofs() {
+        true => None,
+        false => Some(
+            tokio::task::spawn_blocking(build_v2)
+                .await
+                .expect("the v2 build does not panic"),
+        ),
+    };
 
     let stage = Stage::open(base_epoch()).await;
     let mut run = stage.setup(&SCENARIO).await;
+    let (verifier, source_hash) = match &v2 {
+        Some(v2) => (deploy_v2_verifiers(&stage, &v2.root), v2.source_hash),
+        None => (
+            stage.deployment.composite_verifier,
+            policy_source_hash(
+                SCHEME,
+                &project_root().join(PolicyVersion::V2.source_path()),
+            )
+            .expect("hash v2"),
+        ),
+    };
     run.upgrade(Upgrade {
-        verifier: deploy_v2_verifiers(&stage, &v2.root),
-        source_hash: v2.source_hash,
+        verifier,
+        source_hash,
+        version: PolicyVersion::V2,
     });
 
     // Under v1 the large payment lands. After activation a wallet still on v1 proves
@@ -77,9 +99,12 @@ async fn a_policy_upgrade_refuses_a_payment_the_old_policy_let_through() {
     let mut upgraded = false;
     for step in SCENARIO.moves {
         let prover: &dyn Prover = match step {
-            Move::StaleTransfer { .. } => prover(),
-            _ if upgraded => &v2.prover,
-            _ => prover(),
+            Move::StaleTransfer { .. } => prover(stage.profile()),
+            _ if upgraded => match &v2 {
+                Some(v2) => &v2.prover,
+                None => prover(stage.profile()),
+            },
+            _ => prover(stage.profile()),
         };
         stage.step(&mut run, step, prover).await;
         upgraded |= matches!(step, Move::SetPolicy { .. });
@@ -92,27 +117,51 @@ async fn a_policy_upgrade_refuses_a_payment_the_old_policy_let_through() {
             .await
             .expect("effectivePolicy")
             .policy_source_hash,
-        v2.source_hash
+        source_hash
     );
 
-    // A wallet on v2 cannot prove the large payment at all.
+    // A wallet on v2 refuses to build the large payment: v2's rule blocks it before
+    // any proof exists.
     let large = Move::Transfer {
         actor: "alice",
         to: "bob",
         amount: 15_000 * MUSDC,
     };
-    let Prepared::Prove(request) = run.prepare(&large).expect("the payment prepares")
-    else {
-        panic!("a transfer proves");
+    let Err(refused) = run.prepare(&large) else {
+        panic!("the wallet must refuse the payment");
     };
-    let refused = v2
-        .prover
-        .prove(request)
-        .expect_err("v2 must refuse to prove");
     assert!(
-        format!("{refused:?}").contains("single transaction over the threshold"),
-        "v2 fails for another reason: {refused:?}"
+        matches!(
+            refused,
+            MoveError::Wallet(wallet::Error::PolicyBlocked(PolicyError::Blocked))
+        ),
+        "v2 refuses for another reason: {refused:?}"
     );
+
+    // The v2 circuit enforces the rule on its own. A wallet that holds v2 under v1's
+    // rules builds the payment, and v2 cannot prove it. The mock prover evaluates no
+    // policy, so this check needs real proofs.
+    if let Some(v2) = &v2 {
+        run.upgrade(Upgrade {
+            verifier,
+            source_hash,
+            version: PolicyVersion::V1,
+        });
+        let Prepared::Prove(request) = run
+            .prepare(&large)
+            .expect("v1's rules let the payment through")
+        else {
+            panic!("a transfer proves");
+        };
+        let refused = v2
+            .prover
+            .prove(request)
+            .expect_err("v2 must refuse to prove");
+        assert!(
+            format!("{refused:?}").contains("single transaction over the threshold"),
+            "v2 fails for another reason: {refused:?}"
+        );
+    }
 
     finish(run);
 }
@@ -164,6 +213,7 @@ fn build_v2() -> PolicyV2 {
     let contracts = project_root().join("contracts/src");
     for file in [
         "CompositeVerifier.sol",
+        "DeploymentProfile.sol",
         "interfaces/IVerifier.sol",
         "interfaces/IUltraVerifier.sol",
     ] {
@@ -204,13 +254,15 @@ fn deploy_v2_verifiers(stage: &Stage, root: &Path) -> AlloyAddress {
             .and_then(|rest| rest.trim().parse().ok())
             .unwrap_or_else(|| panic!("no `Deployed to:` line for {contract}:\n{stdout}"))
     };
-    let verifiers: Vec<String> = ["deposit", "transfer", "withdraw"]
+    let mut args: Vec<String> = ["deposit", "transfer", "withdraw"]
         .iter()
         .map(|circuit| {
             create(&format!("src/{circuit}.sol:HonkVerifier"), &[]).to_string()
         })
         .collect();
-    create("src/CompositeVerifier.sol:CompositeVerifier", &verifiers)
+    // `setPolicy` refuses a composite whose `PROOF_SYSTEM` is not the pool's.
+    args.push((ProofSystem::UltraHonkV1 as u8).to_string());
+    create("src/CompositeVerifier.sol:CompositeVerifier", &args)
 }
 
 fn copy_dir(from: &Path, to: &Path) {

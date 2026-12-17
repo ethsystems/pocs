@@ -5,9 +5,14 @@
 
 use rand::CryptoRng;
 
-use crate::error::CryptoError;
+use crate::{
+    crypto::encryption::AuditCipher,
+    error::CryptoError,
+};
 
 pub trait AuditEncryptor: Send + Sync {
+    /// The cipher of the committee key; the wallet refuses one that is not its profile's.
+    fn cipher(&self) -> AuditCipher;
     fn committee_version(&self) -> u64;
     fn encrypt(
         &self,

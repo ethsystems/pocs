@@ -1,10 +1,13 @@
-//! `sealring`'s suite v1 over secp256k1 (K256 KEM),
+//! `sealring`'s suite v1 over secp256k1 (K256 KEM) or X-Wing (ML-KEM-768 with X25519).
 //!
 //! Callers pass already-serialized bytes, not one fixed note type, so the domain's
 //! note codec is a byte-copy passthrough.
 //!
 //! Each key carries its KEM, so `encrypt`/`decrypt` dispatch on the key. The two
-//! channel enums below name the scheme per channel; both resolve to a [`Kem`].
+//! channel enums below name the scheme per channel; both resolve to a [`Kem`]. An
+//! envelope names its own KEM in its header, so no byte is added for either choice.
+
+use std::sync::Arc;
 
 use k256::elliptic_curve::{
     Generate,
@@ -16,27 +19,40 @@ use sealring::{
     K256,
     Recipient,
     SealedNote,
+    XWing,
+    adapters::xwing::{
+        XWingPublicKey,
+        XWingSecretKey,
+    },
 };
 
 use crate::error::CryptoError;
 
 const DOMAIN_TAG: &str = "shielded-pool-compliance-ecies-v1";
 
+/// An X-Wing decapsulation key is its draft-11 seed.
+const XWING_SEED_LEN: usize = 32;
+
 /// The cipher for the `0x01` value-note and `0x02` owner compliance-note elements.
-/// sealring envelopes start with their own version byte and KEM id, so no byte is
-/// added for this choice.
+/// The discriminants are the shielded-pool-pq SPEC "Versioned enums" codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum NoteCipher {
     /// sealring suite v1, KEM over secp256k1.
-    SealringK256V1,
+    SealringK256V1 = 1,
+    /// sealring suite v1, X-Wing KEM.
+    SealringXWingV1 = 2,
 }
 
 /// The cipher for the `0x03` compliance-note element to the audit committee. A single
 /// key stands in for Silent Threshold Encryption; see `domain::keys::AuditViewingKey`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum AuditCipher {
     /// sealring suite v1, KEM over secp256k1.
-    SealringK256V1,
+    SealringK256V1 = 1,
+    /// sealring suite v1, X-Wing KEM, still a single key.
+    SealringXWingV1 = 2,
 }
 
 /// The sealring KEM a key belongs to. Both channel enums resolve to one, so the key
@@ -44,12 +60,32 @@ pub enum AuditCipher {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kem {
     K256,
+    XWing,
 }
 
 impl From<NoteCipher> for Kem {
     fn from(cipher: NoteCipher) -> Self {
         match cipher {
             NoteCipher::SealringK256V1 => Self::K256,
+            NoteCipher::SealringXWingV1 => Self::XWing,
+        }
+    }
+}
+
+impl From<Kem> for NoteCipher {
+    fn from(kem: Kem) -> Self {
+        match kem {
+            Kem::K256 => Self::SealringK256V1,
+            Kem::XWing => Self::SealringXWingV1,
+        }
+    }
+}
+
+impl From<Kem> for AuditCipher {
+    fn from(kem: Kem) -> Self {
+        match kem {
+            Kem::K256 => Self::SealringK256V1,
+            Kem::XWing => Self::SealringXWingV1,
         }
     }
 }
@@ -58,34 +94,60 @@ impl From<AuditCipher> for Kem {
     fn from(cipher: AuditCipher) -> Self {
         match cipher {
             AuditCipher::SealringK256V1 => Self::K256,
+            AuditCipher::SealringXWingV1 => Self::XWing,
         }
     }
 }
 
+/// The X-Wing arm keeps the expanded key inside a `Recipient`, so a scan does not
+/// re-run ML-KEM key generation per envelope; behind an `Arc` because it is kilobytes
+/// wide and a cloned wallet only reads it.
 #[derive(Clone)]
 pub(crate) enum SecretKey {
     K256(k256::SecretKey),
+    XWing(Arc<Recipient<XWing>>),
 }
 
 impl SecretKey {
     pub(crate) fn generate(kem: Kem, rng: &mut impl CryptoRng) -> Self {
         match kem {
             Kem::K256 => Self::K256(k256::SecretKey::generate_from_rng(rng)),
+            Kem::XWing => {
+                Self::XWing(Arc::new(Recipient::new(XWingSecretKey::generate(rng))))
+            }
         }
     }
 
-    /// For `Kem::K256`, a 32-byte big-endian scalar.
+    /// For `Kem::K256`, a 32-byte big-endian scalar; for `Kem::XWing`, the 32-byte
+    /// seed.
     pub(crate) fn from_bytes(kem: Kem, bytes: &[u8]) -> Result<Self, CryptoError> {
         match kem {
             Kem::K256 => k256::SecretKey::from_slice(bytes)
                 .map(Self::K256)
-                .map_err(|_| CryptoError::MalformedCiphertext),
+                .map_err(|_| CryptoError::MalformedKey),
+            Kem::XWing => {
+                let seed: &[u8; XWING_SEED_LEN] =
+                    bytes.try_into().map_err(|_| CryptoError::MalformedKey)?;
+                Ok(Self::XWing(Arc::new(Recipient::new(
+                    XWingSecretKey::from_seed(seed),
+                ))))
+            }
+        }
+    }
+
+    pub(crate) fn kem(&self) -> Kem {
+        match self {
+            Self::K256(_) => Kem::K256,
+            Self::XWing(_) => Kem::XWing,
         }
     }
 
     pub(crate) fn public_key(&self) -> PublicKey {
         match self {
             Self::K256(secret) => PublicKey::K256(secret.public_key()),
+            Self::XWing(recipient) => {
+                PublicKey::XWing(Box::new(recipient.public_key().clone()))
+            }
         }
     }
 }
@@ -93,22 +155,36 @@ impl SecretKey {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum PublicKey {
     K256(k256::PublicKey),
+    XWing(Box<XWingPublicKey>),
 }
 
 impl PublicKey {
-    /// For `Kem::K256`, a SEC1 point, compressed or not.
+    pub(crate) fn kem(&self) -> Kem {
+        match self {
+            Self::K256(_) => Kem::K256,
+            Self::XWing(_) => Kem::XWing,
+        }
+    }
+
+    /// For `Kem::K256`, a SEC1 point, compressed or not; for `Kem::XWing`, the
+    /// 1216-byte draft-11 encoding.
     pub(crate) fn from_bytes(kem: Kem, bytes: &[u8]) -> Result<Self, CryptoError> {
         match kem {
             Kem::K256 => k256::PublicKey::from_sec1_bytes(bytes)
                 .map(Self::K256)
-                .map_err(|_| CryptoError::MalformedCiphertext),
+                .map_err(|_| CryptoError::MalformedKey),
+            Kem::XWing => XWingPublicKey::try_from(bytes)
+                .map(|key| Self::XWing(Box::new(key)))
+                .map_err(|_| CryptoError::MalformedKey),
         }
     }
 
-    /// For `Kem::K256`, the compressed SEC1 point.
+    /// For `Kem::K256`, the compressed SEC1 point; for `Kem::XWing`, the draft-11
+    /// encoding.
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         match self {
             Self::K256(public) => public.to_sec1_point(true).as_bytes().to_vec(),
+            Self::XWing(public) => public.to_bytes().to_vec(),
         }
     }
 }
@@ -145,6 +221,12 @@ pub(crate) fn encrypt(
                 .as_bytes()
                 .to_vec()
         }
+        PublicKey::XWing(recipient) => {
+            sealring::seal::<XWing, BytesDomain>(recipient, &plaintext.to_vec(), aad, rng)
+                .expect("sealing to an imported X-Wing public key never fails")
+                .as_bytes()
+                .to_vec()
+        }
     }
 }
 
@@ -170,6 +252,13 @@ pub(crate) fn decrypt(
                 .map_err(|_| CryptoError::DecryptionFailed)?
                 .ok_or(CryptoError::DecryptionFailed)
         }
+        SecretKey::XWing(recipient) => {
+            let envelope = SealedNote::<XWing, _>::parse(ciphertext)
+                .map_err(|_| CryptoError::MalformedCiphertext)?;
+            sealring::open::<XWing, BytesDomain, _>(recipient, &envelope, aad)
+                .map_err(|_| CryptoError::DecryptionFailed)?
+                .ok_or(CryptoError::DecryptionFailed)
+        }
     }
 }
 
@@ -177,76 +266,151 @@ pub(crate) fn decrypt(
 mod tests {
     use super::*;
 
-    fn key_pair() -> (SecretKey, PublicKey) {
-        let secret = SecretKey::generate(Kem::K256, &mut rand::rng());
+    const KEMS: [Kem; 2] = [Kem::K256, Kem::XWing];
+
+    fn key_pair(kem: Kem) -> (SecretKey, PublicKey) {
+        let secret = SecretKey::generate(kem, &mut rand::rng());
         let public = secret.public_key();
         (secret, public)
     }
 
     #[test]
     fn round_trips_through_a_fresh_key_pair() {
-        let (secret, public) = key_pair();
+        for kem in KEMS {
+            let (secret, public) = key_pair(kem);
 
-        let plaintext = b"compliance note payload";
-        let ciphertext = encrypt(plaintext, &public, b"aad", &mut rand::rng());
-        let decrypted =
-            decrypt(&ciphertext, &secret, b"aad").expect("valid ciphertext decrypts");
+            let plaintext = b"compliance note payload";
+            let ciphertext = encrypt(plaintext, &public, b"aad", &mut rand::rng());
+            let decrypted =
+                decrypt(&ciphertext, &secret, b"aad").expect("valid ciphertext decrypts");
 
-        assert_eq!(decrypted, plaintext);
+            assert_eq!(decrypted, plaintext, "{kem:?}");
+        }
     }
 
     #[test]
     fn decrypt_fails_with_the_wrong_key() {
-        let (_, public) = key_pair();
-        let (wrong_secret, _) = key_pair();
+        for kem in KEMS {
+            let (_, public) = key_pair(kem);
+            let (wrong_secret, _) = key_pair(kem);
 
-        let ciphertext = encrypt(b"secret", &public, b"aad", &mut rand::rng());
-        assert!(matches!(
-            decrypt(&ciphertext, &wrong_secret, b"aad"),
-            Err(CryptoError::DecryptionFailed)
-        ));
+            let ciphertext = encrypt(b"secret", &public, b"aad", &mut rand::rng());
+            assert!(
+                matches!(
+                    decrypt(&ciphertext, &wrong_secret, b"aad"),
+                    Err(CryptoError::DecryptionFailed)
+                ),
+                "{kem:?}"
+            );
+        }
     }
 
+    /// The envelope names its KEM, so a key of the other KEM refuses it at parse.
     #[test]
-    fn decrypt_fails_on_tampered_ciphertext() {
-        let (secret, public) = key_pair();
-
-        let mut ciphertext = encrypt(b"secret", &public, b"aad", &mut rand::rng());
-        let last = ciphertext.len() - 1;
-        ciphertext[last] ^= 0xff;
-
+    fn decrypt_refuses_an_envelope_of_the_other_kem() {
+        let (_, k256_public) = key_pair(Kem::K256);
+        let (xwing_secret, _) = key_pair(Kem::XWing);
+        let ciphertext = encrypt(b"secret", &k256_public, b"aad", &mut rand::rng());
         assert!(matches!(
-            decrypt(&ciphertext, &secret, b"aad"),
-            Err(CryptoError::DecryptionFailed)
-        ));
-    }
-
-    #[test]
-    fn decrypt_fails_on_truncated_ciphertext() {
-        let (secret, _) = key_pair();
-        assert!(matches!(
-            decrypt(&[0u8; 5], &secret, b"aad"),
+            decrypt(&ciphertext, &xwing_secret, b"aad"),
             Err(CryptoError::MalformedCiphertext)
         ));
     }
 
     #[test]
-    fn repeated_encryptions_use_distinct_ephemeral_keys_and_ciphertexts() {
-        let (_, public) = key_pair();
+    fn decrypt_fails_on_tampered_ciphertext() {
+        for kem in KEMS {
+            let (secret, public) = key_pair(kem);
 
-        let a = encrypt(b"same plaintext", &public, b"aad", &mut rand::rng());
-        let b = encrypt(b"same plaintext", &public, b"aad", &mut rand::rng());
-        assert_ne!(a, b);
+            let mut ciphertext = encrypt(b"secret", &public, b"aad", &mut rand::rng());
+            let last = ciphertext.len() - 1;
+            ciphertext[last] ^= 0xff;
+
+            assert!(
+                matches!(
+                    decrypt(&ciphertext, &secret, b"aad"),
+                    Err(CryptoError::DecryptionFailed)
+                ),
+                "{kem:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_key_bytes_are_refused_as_malformed_keys() {
+        for kem in KEMS {
+            assert!(
+                matches!(
+                    SecretKey::from_bytes(kem, &[0u8; 5]),
+                    Err(CryptoError::MalformedKey)
+                ),
+                "{kem:?}"
+            );
+            assert!(
+                matches!(
+                    PublicKey::from_bytes(kem, &[0u8; 5]),
+                    Err(CryptoError::MalformedKey)
+                ),
+                "{kem:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decrypt_fails_on_truncated_ciphertext() {
+        for kem in KEMS {
+            let (secret, _) = key_pair(kem);
+            assert!(
+                matches!(
+                    decrypt(&[0u8; 5], &secret, b"aad"),
+                    Err(CryptoError::MalformedCiphertext)
+                ),
+                "{kem:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_encryptions_use_distinct_ephemeral_keys_and_ciphertexts() {
+        for kem in KEMS {
+            let (_, public) = key_pair(kem);
+
+            let a = encrypt(b"same plaintext", &public, b"aad", &mut rand::rng());
+            let b = encrypt(b"same plaintext", &public, b"aad", &mut rand::rng());
+            assert_ne!(a, b, "{kem:?}");
+        }
     }
 
     #[test]
     fn decrypt_fails_under_a_different_aad() {
-        let (secret, public) = key_pair();
+        for kem in KEMS {
+            let (secret, public) = key_pair(kem);
 
-        let ciphertext = encrypt(b"secret", &public, b"aad-one", &mut rand::rng());
-        assert!(matches!(
-            decrypt(&ciphertext, &secret, b"aad-two"),
-            Err(CryptoError::DecryptionFailed)
-        ));
+            let ciphertext = encrypt(b"secret", &public, b"aad-one", &mut rand::rng());
+            assert!(
+                matches!(
+                    decrypt(&ciphertext, &secret, b"aad-two"),
+                    Err(CryptoError::DecryptionFailed)
+                ),
+                "{kem:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xwing_keys_round_trip_through_their_bytes() {
+        let secret = SecretKey::generate(Kem::XWing, &mut rand::rng());
+        let SecretKey::XWing(recipient) = &secret else {
+            panic!("generated an X-Wing key")
+        };
+        let restored = SecretKey::from_bytes(Kem::XWing, recipient.secret_key().seed())
+            .expect("a 32-byte seed");
+        assert!(restored.public_key() == secret.public_key());
+
+        let public_bytes = secret.public_key().to_bytes();
+        assert_eq!(public_bytes.len(), 1216);
+        let parsed =
+            PublicKey::from_bytes(Kem::XWing, &public_bytes).expect("draft-11 encoding");
+        assert!(parsed == secret.public_key());
     }
 }

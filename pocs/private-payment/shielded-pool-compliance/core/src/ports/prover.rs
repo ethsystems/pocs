@@ -18,10 +18,17 @@ use crate::{
 
 /// The proof system a `Prover` adapter and the on-chain verifiers speak. Proof bytes
 /// carry no version of their own; the pool routes a proof by verifier address.
+/// The discriminants are the shielded-pool-pq SPEC "Versioned enums" codes; the Binius
+/// proof field leads with its code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum ProofSystem {
     /// Noir circuits proved with Barretenberg UltraHonk (`adapters::bb_prover`).
-    UltraHonkV1,
+    UltraHonkV1 = 1,
+    /// Binius64, profile R10 (rate 1/1024, 14 queries). Its `Prover` adapter is
+    /// shielded-pool-pq's `BiniusProver`; this crate has none, and its test harness
+    /// yields `ProverError::NoAdapter`.
+    Binius64R10V1 = 2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,6 +79,9 @@ pub struct CircuitProof {
 }
 
 pub trait Prover: Send + Sync {
+    /// The proof system this adapter proves in, which MUST be the profile's.
+    fn proof_system(&self) -> ProofSystem;
+
     fn prove(&self, request: &ProofRequest) -> Result<CircuitProof, ProverError>;
 
     /// `Ok(false)` means the proof was checked and rejected; `Err` means the backend

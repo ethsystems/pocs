@@ -12,6 +12,9 @@ import {HonkVerifier as DepositHonkVerifier} from "../src/verifiers/DepositVerif
 import {HonkVerifier as TransferHonkVerifier} from "../src/verifiers/TransferVerifier.sol";
 import {HonkVerifier as WithdrawHonkVerifier} from "../src/verifiers/WithdrawVerifier.sol";
 import {HonkVerifier as WithdrawUngatedHonkVerifier} from "../src/verifiers/WithdrawUngatedVerifier.sol";
+import {HashScheme} from "../src/HashScheme.sol";
+import {PublicInputEncoding} from "../src/PublicInputs.sol";
+import {ProofSystem, TreeCap, DeploymentProfile} from "../src/DeploymentProfile.sol";
 
 /// @title Deploy
 /// @notice Deploys the full stack. `use_mock_verifier` swaps the four circuit
@@ -45,13 +48,15 @@ contract Deploy is Script, Config {
             config.get("min_cohort_size").toUint256(),
             config.get("governance").toAddress(),
             config.get("timelock_controller").toAddress(),
-            config.get("overlap_epochs").toUint256()
+            config.get("overlap_epochs").toUint256(),
+            HashScheme.PoseidonBn254V1,
+            TreeCap.CircuitDepthV1
         );
         console.log("AttestationRegistry:", address(registry));
 
         Verifiers memory v = _resolveVerifiers(useMockVerifier);
 
-        CompositeVerifier composite = new CompositeVerifier(v.deposit, v.transfer, v.withdraw);
+        CompositeVerifier composite = new CompositeVerifier(v.deposit, v.transfer, v.withdraw, ProofSystem.UltraHonkV1);
         console.log("CompositeVerifier:", address(composite));
 
         ShieldedPool pool = new ShieldedPool(_poolParams(address(token), address(registry), address(composite), v));
@@ -79,10 +84,10 @@ contract Deploy is Script, Config {
     ///      since a configured address is a real verifier.
     function _resolveVerifiers(bool useMockVerifier) internal returns (Verifiers memory v) {
         if (useMockVerifier) {
-            v.deposit = address(new MockUltraVerifier());
-            v.transfer = address(new MockUltraVerifier());
-            v.withdraw = address(new MockUltraVerifier());
-            v.withdrawUngated = address(new MockUltraVerifier());
+            v.deposit = address(new MockUltraVerifier(ProofSystem.UltraHonkV1));
+            v.transfer = address(new MockUltraVerifier(ProofSystem.UltraHonkV1));
+            v.withdraw = address(new MockUltraVerifier(ProofSystem.UltraHonkV1));
+            v.withdrawUngated = address(new MockUltraVerifier(ProofSystem.UltraHonkV1));
         } else {
             v.deposit = config.get("deposit_verifier_address").toAddress();
             if (v.deposit == address(0)) v.deposit = address(new DepositHonkVerifier());
@@ -125,7 +130,11 @@ contract Deploy is Script, Config {
             timelockController: config.get("timelock_controller").toAddress(),
             guardian: config.get("guardian").toAddress(),
             curator: config.get("curator").toAddress(),
-            committee: config.get("committee").toAddress()
+            committee: config.get("committee").toAddress(),
+            hashScheme: HashScheme.PoseidonBn254V1,
+            publicInputEncoding: PublicInputEncoding.Bn254FieldV1,
+            proofSystem: ProofSystem.UltraHonkV1,
+            deploymentProfile: DeploymentProfile.UltraHonkPoseidonV1
         });
     }
 }

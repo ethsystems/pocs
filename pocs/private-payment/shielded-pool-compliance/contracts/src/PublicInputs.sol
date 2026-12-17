@@ -18,6 +18,10 @@ library DepositPublicInputs {
     uint256 internal constant MIN_ACCEPTED_GENERATION = 11;
     uint256 internal constant PAYLOAD_COMMITMENT = 12;
     uint256 internal constant LENGTH = 13;
+    /// @dev Typed inputs under `Bytes32WordsV1` (shielded-pool-pq SPEC "Public inputs").
+    uint256 internal constant ADDRESS_MASK = 1 << TOKEN;
+    uint256 internal constant U64_MASK =
+        (1 << AMOUNT) | (1 << EPOCH) | (1 << EPOCH_SECONDS) | (1 << MIN_ACCEPTED_GENERATION);
 }
 
 /// @notice Indexes into the transfer circuit's 14 public inputs. Order MUST match
@@ -40,6 +44,9 @@ library TransferPublicInputs {
     uint256 internal constant MIN_ACCEPTED_GENERATION = 12;
     uint256 internal constant PAYLOAD_COMMITMENT = 13;
     uint256 internal constant LENGTH = 14;
+    /// @dev Typed inputs under `Bytes32WordsV1` (shielded-pool-pq SPEC "Public inputs").
+    uint256 internal constant ADDRESS_MASK = 0;
+    uint256 internal constant U64_MASK = (1 << EPOCH) | (1 << EPOCH_SECONDS) | (1 << MIN_ACCEPTED_GENERATION);
 }
 
 /// @notice Indexes into the gated withdraw circuit's 14 public inputs. Order MUST
@@ -60,6 +67,10 @@ library WithdrawPublicInputs {
     uint256 internal constant MIN_ACCEPTED_GENERATION = 12;
     uint256 internal constant PAYLOAD_COMMITMENT = 13;
     uint256 internal constant LENGTH = 14;
+    /// @dev Typed inputs under `Bytes32WordsV1` (shielded-pool-pq SPEC "Public inputs").
+    uint256 internal constant ADDRESS_MASK = (1 << TOKEN) | (1 << RECIPIENT);
+    uint256 internal constant U64_MASK =
+        (1 << AMOUNT) | (1 << EPOCH) | (1 << EPOCH_SECONDS) | (1 << MIN_ACCEPTED_GENERATION);
 }
 
 /// @notice Indexes into the ungated withdraw circuit's 5 public inputs, the
@@ -72,13 +83,18 @@ library UngatedWithdrawPublicInputs {
     uint256 internal constant RECIPIENT = 3;
     uint256 internal constant COMMITMENT_ROOT = 4;
     uint256 internal constant LENGTH = 5;
+    /// @dev Typed inputs under `Bytes32WordsV1`: `AMOUNT` is a `U64` there, not the
+    ///      unchecked field of the Noir circuit (shielded-pool-pq SPEC "Changes from SPC").
+    uint256 internal constant ADDRESS_MASK = (1 << TOKEN) | (1 << RECIPIENT);
+    uint256 internal constant U64_MASK = 1 << AMOUNT;
 }
 
 /// @notice Mirrors the Rust `domain::public_inputs::PublicInputEncoding`: how a public
-///         input word maps onto the verifier's field. Code 0 is invalid.
+///         input word maps onto the verifier's statement. Code 0 is invalid.
 enum PublicInputEncoding {
     Invalid,
-    Bn254FieldV1
+    Bn254FieldV1,
+    Bytes32WordsV1
 }
 
 /// @notice Shared canonicality check for every entry point's public inputs.
@@ -89,13 +105,33 @@ library PublicInputs {
     error NonCanonicalInput();
     error UnknownPublicInputEncoding();
 
-    /// @notice `2^256 / p` is about 5.29, so a prover submitting `vn + p` presents the
-    ///         same field element to the verifier and an unseen key to the
-    ///         `nullifiers` mapping, forking a compliance chain at a repeated `seq`.
-    function requireCanonical(PublicInputEncoding encoding, bytes32[] memory inputs) internal pure {
+    /// @notice Under `Bn254FieldV1`, `2^256 / p` is about 5.29, so a prover submitting
+    ///         `vn + p` presents the same field element to the verifier and an unseen
+    ///         key to the `nullifiers` mapping, forking a compliance chain at a
+    ///         repeated `seq`. Under `Bytes32WordsV1` (shielded-pool-pq SPEC
+    ///         "Canonicalization") a `Bytes32` input takes any value, and the inputs
+    ///         whose bit is set in `addressMask` or `u64Mask` (the circuit library's
+    ///         `ADDRESS_MASK` and `U64_MASK`) MUST carry 12 or 24 zero high bytes.
+    function requireCanonical(
+        PublicInputEncoding encoding,
+        bytes32[] memory inputs,
+        uint256 addressMask,
+        uint256 u64Mask
+    ) internal pure {
         if (encoding == PublicInputEncoding.Bn254FieldV1) {
             for (uint256 i = 0; i < inputs.length; i++) {
                 if (uint256(inputs[i]) >= BN254_MODULUS) revert NonCanonicalInput();
+            }
+            return;
+        }
+        if (encoding == PublicInputEncoding.Bytes32WordsV1) {
+            for (uint256 i = 0; i < inputs.length; i++) {
+                uint256 word = uint256(inputs[i]);
+                if ((u64Mask >> i) & 1 == 1) {
+                    if (word >> 64 != 0) revert NonCanonicalInput();
+                } else if ((addressMask >> i) & 1 == 1) {
+                    if (word >> 160 != 0) revert NonCanonicalInput();
+                }
             }
             return;
         }

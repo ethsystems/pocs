@@ -17,8 +17,9 @@ use crate::{
     profile::Profile,
 };
 
-/// The profile every scenario runs under: the deployed contracts, the verifiers and the
-/// committed traces are this one's.
+/// The profile of this crate's deployment: its contracts, its verifiers and the committed
+/// traces are this one's. A run takes the profile of the pool it plays against
+/// (`Run::new`); only `Run::resume`, which replays a committed trace, assumes this one.
 pub const PROFILE: Profile = Profile::ULTRAHONK_POSEIDON_V1;
 
 /// Every scenario runs in this epoch, the first of an attestation period, so the
@@ -62,27 +63,29 @@ impl ShieldedPersona {
         SpendingKey::from_canonical_bytes(self.spending).expect("canonical persona key")
     }
 
-    pub fn viewing_key(&self) -> ViewingKey {
-        ViewingKey::from_bytes(PROFILE.note_cipher, &self.viewing)
-            .expect("valid k256 scalar")
+    pub fn viewing_key(&self, profile: Profile) -> ViewingKey {
+        ViewingKey::from_bytes(profile.note_cipher, &self.viewing)
+            .expect("a valid persona key under every cipher")
     }
 
-    pub fn compliance_viewing_key(&self) -> ComplianceViewingKey {
-        ComplianceViewingKey::from_bytes(PROFILE.note_cipher, &self.compliance)
-            .expect("valid k256 scalar")
+    pub fn compliance_viewing_key(&self, profile: Profile) -> ComplianceViewingKey {
+        ComplianceViewingKey::from_bytes(profile.note_cipher, &self.compliance)
+            .expect("a valid persona key under every cipher")
     }
 
-    pub fn owner(&self) -> OwnerPubkey {
-        self.spending_key().derive_owner_pubkey(PROFILE.hash)
+    pub fn owner(&self, profile: Profile) -> OwnerPubkey {
+        self.spending_key()
+            .derive_owner_pubkey(profile.hash)
+            .expect("a canonical persona key is a word of every scheme")
     }
 }
 
 pub(crate) static AUDIT_KEY: [u8; 32] = [0x31; 32];
 
 /// The audit committee's key.
-pub fn audit_key() -> AuditViewingKey {
-    AuditViewingKey::from_bytes(PROFILE.audit_cipher, &AUDIT_KEY)
-        .expect("valid k256 scalar")
+pub fn audit_key(profile: Profile) -> AuditViewingKey {
+    AuditViewingKey::from_bytes(profile.audit_cipher, &AUDIT_KEY)
+        .expect("a valid committee key under every cipher")
 }
 
 /// A stage of the story, for the trace header.

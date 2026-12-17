@@ -38,8 +38,8 @@ const _: () = assert!(FIRST + SECOND > AGGREGATE_THRESHOLD);
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn crossing_the_aggregate_threshold_sets_the_flag_in_the_committed_note() {
     let stage = Stage::open(base_epoch()).await;
-    let mut alice = TestWallet::new();
-    let bob = TestWallet::new();
+    let mut alice = TestWallet::new(&stage.ctx);
+    let bob = TestWallet::new(&stage.ctx);
     enroll(&stage, &[&alice, &bob]).await;
     mint_and_approve(&stage.harness, &stage.deployment, DEPLOYER, DEPOSIT).await;
 
@@ -113,7 +113,8 @@ async fn crossing_the_aggregate_threshold_sets_the_flag_in_the_committed_note() 
     let committed =
         observed_compliance_commitments(&stage.harness, &stage.deployment).await;
     let anchors: BTreeSet<_> = committed.iter().copied().collect();
-    let auditor = Auditor::new(stage.audit_key, PROFILE);
+    let auditor = Auditor::new(stage.audit_key, stage.deployment.profile)
+        .expect("the stage's audit key fits its profile");
     let chain = auditor
         .reconstruct_chain(
             stage.ctx.state_tag,

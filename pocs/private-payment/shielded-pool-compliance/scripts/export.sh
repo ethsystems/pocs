@@ -87,7 +87,7 @@ for circuit in deposit transfer withdraw; do
     "$BB" write_vk -t evm -b "$V2/circuits/target/spc_$circuit.json" -o "$V2/vk/$circuit"
     "$BB" write_solidity_verifier -t evm --optimized -k "$V2/vk/$circuit/vk" -o "$V2/src/$circuit.sol"
 done
-for file in CompositeVerifier.sol interfaces/IVerifier.sol interfaces/IUltraVerifier.sol; do
+for file in CompositeVerifier.sol DeploymentProfile.sol interfaces/IVerifier.sol interfaces/IUltraVerifier.sol; do
     cp "contracts/src/$file" "$V2/src/$file"
 done
 printf '[profile.default]\nsrc = "src"\nout = "out"\noptimizer = true\noptimizer_runs = 100\n' > "$V2/foundry.toml"
@@ -144,8 +144,9 @@ for trace in traces/*.jsonl; do
 
     scenario="$(head -1 "$trace" | node -pe 'JSON.parse(require("fs").readFileSync(0)).scenario')"
     if [ "$scenario" = "$UPGRADE" ]; then
+        # The last argument is `ProofSystem.UltraHonkV1`.
         create src/CompositeVerifier.sol:CompositeVerifier --constructor-args \
-            "$(create src/deposit.sol:HonkVerifier)" "$(create src/transfer.sol:HonkVerifier)" "$(create src/withdraw.sol:HonkVerifier)" > /dev/null
+            "$(create src/deposit.sol:HonkVerifier)" "$(create src/transfer.sol:HonkVerifier)" "$(create src/withdraw.sol:HonkVerifier)" 1 > /dev/null
     fi
 
     # The wasm runner loads the accounts; the block and transaction history is most of the dump.

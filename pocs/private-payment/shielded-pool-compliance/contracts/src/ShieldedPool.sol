@@ -18,7 +18,7 @@ import {
 } from "./PublicInputs.sol";
 import {LeanIMT, LeanIMTData} from "./LeanIMT.sol";
 import {HashScheme, SchemeHash} from "./HashScheme.sol";
-import {ProofSystem, DeploymentProfile} from "./DeploymentProfile.sol";
+import {ProofSystem, TreeCap, DeploymentProfile, servesProofSystem} from "./DeploymentProfile.sol";
 
 /// @title ShieldedPool
 /// @notice Privacy-preserving payment pool with continuous compliance coverage.
@@ -47,22 +47,27 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
     ///      hold 300 operations; kept for the deeper window.
     uint256 public constant MAX_HISTORICAL_ROOTS = 300;
 
-    /// @dev Must match the Rust `Profile` the clients run: the commitment tree,
-    ///      the payload binding and the public inputs follow these.
-    HashScheme internal constant HASH_SCHEME = HashScheme.PoseidonBn254V1;
-    PublicInputEncoding internal constant PUBLIC_INPUT_ENCODING = PublicInputEncoding.Bn254FieldV1;
+    /// @dev Under `TreeCap.CircuitDepthV1` the tree MUST NOT hold more than 2^32
+    ///      leaves, the circuits' commitment tree depth.
+    uint256 public constant MAX_COMMITMENT_LEAVES = 2 ** 32;
 
-    /// @notice The deployment's proof system and profile codes, public so a client reads
-    ///         the profile from the pool rather than assuming it.
-    ProofSystem public constant PROOF_SYSTEM = ProofSystem.UltraHonkV1;
-    DeploymentProfile public constant DEPLOYMENT_PROFILE = DeploymentProfile.UltraHonkPoseidonV1;
+    /// @notice The deployment's codes. `DEPLOYMENT_PROFILE` fixes the other four, and
+    ///         the constructor reverts unless they agree with it; a client reads it to
+    ///         pick its Rust `Profile`. The commitment tree and the payload binding
+    ///         follow `HASH_SCHEME`, the canonicality check `PUBLIC_INPUT_ENCODING`, the
+    ///         insertion cap `TREE_CAP`. Immutables, not constants, so one build serves
+    ///         every profile; reading one costs the same as reading a constant.
+    DeploymentProfile public immutable DEPLOYMENT_PROFILE;
+    HashScheme public immutable HASH_SCHEME;
+    PublicInputEncoding public immutable PUBLIC_INPUT_ENCODING;
+    ProofSystem public immutable PROOF_SYSTEM;
+    TreeCap public immutable TREE_CAP;
 
     uint8 public constant OP_DEPOSIT = 0;
     uint8 public constant OP_WITHDRAW = 1;
 
     uint256 public immutable EPOCH_SECONDS;
     address public immutable TOKEN;
-    IAttestationRegistry public immutable attestationRegistry;
     uint256 public immutable TIMELOCK_DELAY_SECONDS;
 
     uint256 public immutable MAX_PAUSE_EPOCHS;
@@ -97,6 +102,9 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
     uint256 public pauseWindowStart;
     bool public guardianArmed;
 
+    /// @dev Declared last, so every slot above keeps its position.
+    IAttestationRegistry public attestationRegistry;
+
     event Deposit(
         bytes32 indexed commitment,
         uint256 amount,
@@ -129,6 +137,7 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
     event PolicyActivated(address verifier, bytes32 policySourceHash);
     event PolicyCancelled();
     event UngatedWithdrawVerifierUpdated(address verifier);
+    event AttestationRegistryUpdated(address registry);
     event BlockedFundsAccountUpdated(address account);
     event BlockedFundsClaimed(bytes32 indexed nullifier, uint256 amount);
     event SingleTxThresholdUpdated(uint256 value);
@@ -164,6 +173,11 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
     error BlockedFundsAccountUnset();
     error ActivationTooSoon();
     error PayloadMismatch();
+    error CommitmentTreeFull();
+    error UnknownDeploymentProfile();
+    error ProfileMismatch();
+    error UnknownTreeCap();
+    error WrongProofSystem();
 
     struct ConstructorParams {
         address token;
@@ -183,6 +197,10 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         address guardian;
         address curator;
         address committee;
+        HashScheme hashScheme;
+        PublicInputEncoding publicInputEncoding;
+        ProofSystem proofSystem;
+        DeploymentProfile deploymentProfile;
     }
 
     constructor(ConstructorParams memory p) {
@@ -197,9 +215,19 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         if (p.epochSeconds == 0) revert ZeroEpochSeconds();
         if (p.epochSeconds > block.timestamp) revert EpochSecondsTooLarge();
         if (p.maxBlockedExitPauseEpochs >= p.maxPauseEpochs) revert BlockedExitCeilingNotShorter();
+        if (p.hashScheme == HashScheme.Invalid) revert SchemeHash.UnknownHashScheme();
+        if (p.publicInputEncoding == PublicInputEncoding.Invalid) revert PublicInputs.UnknownPublicInputEncoding();
+        TreeCap treeCap = _requireProfile(p);
+        _requireProofSystem(p.initialVerifier, p.proofSystem);
+        _requireProofSystem(p.ungatedWithdrawVerifier, p.proofSystem);
 
         EPOCH_SECONDS = p.epochSeconds;
         TOKEN = p.token;
+        HASH_SCHEME = p.hashScheme;
+        PUBLIC_INPUT_ENCODING = p.publicInputEncoding;
+        PROOF_SYSTEM = p.proofSystem;
+        TREE_CAP = treeCap;
+        DEPLOYMENT_PROFILE = p.deploymentProfile;
         attestationRegistry = IAttestationRegistry(p.attestationRegistry);
         TIMELOCK_DELAY_SECONDS = p.timelockDelaySeconds;
 
@@ -207,10 +235,6 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         MAX_BLOCKED_EXIT_PAUSE_EPOCHS = p.maxBlockedExitPauseEpochs;
         PAUSE_BUDGET_EPOCHS = p.pauseBudgetEpochs;
         PAUSE_WINDOW_EPOCHS = p.pauseWindowEpochs;
-
-        // A mutual reference would make neither contract deployable second, so the
-        // pool reads the registry's value here and never the reverse.
-        if (attestationRegistry.EPOCH_SECONDS() != EPOCH_SECONDS) revert WrongEpochSeconds();
 
         activeVerifier = p.initialVerifier;
         activePolicySourceHash = p.initialPolicySourceHash;
@@ -270,7 +294,9 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         inputs[DepositPublicInputs.ATTESTER_REVOCATION_ROOT] = p.attesterRevocationRoot;
         inputs[DepositPublicInputs.MIN_ACCEPTED_GENERATION] = bytes32(p.minAcceptedGeneration);
         inputs[DepositPublicInputs.PAYLOAD_COMMITMENT] = p.payloadCommitment;
-        PublicInputs.requireCanonical(PUBLIC_INPUT_ENCODING, inputs);
+        PublicInputs.requireCanonical(
+            PUBLIC_INPUT_ENCODING, inputs, DepositPublicInputs.ADDRESS_MASK, DepositPublicInputs.U64_MASK
+        );
 
         _maybePromotePolicy();
 
@@ -290,6 +316,7 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
 
         nullifiers[p.velocityNullifier] = true;
 
+        _requireTreeRoom(2);
         _tree.insert(HASH_SCHEME, uint256(p.commitment));
         _tree.insert(HASH_SCHEME, uint256(p.complianceCommitmentOut));
         _recordRoot();
@@ -339,7 +366,9 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         inputs[TransferPublicInputs.ATTESTER_REVOCATION_ROOT] = p.attesterRevocationRoot;
         inputs[TransferPublicInputs.MIN_ACCEPTED_GENERATION] = bytes32(p.minAcceptedGeneration);
         inputs[TransferPublicInputs.PAYLOAD_COMMITMENT] = p.payloadCommitment;
-        PublicInputs.requireCanonical(PUBLIC_INPUT_ENCODING, inputs);
+        PublicInputs.requireCanonical(
+            PUBLIC_INPUT_ENCODING, inputs, TransferPublicInputs.ADDRESS_MASK, TransferPublicInputs.U64_MASK
+        );
 
         _maybePromotePolicy();
 
@@ -365,6 +394,7 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         nullifiers[p.nullifier1] = true;
         nullifiers[p.velocityNullifier] = true;
 
+        _requireTreeRoom(3);
         _tree.insert(HASH_SCHEME, uint256(p.commitmentOut0));
         _tree.insert(HASH_SCHEME, uint256(p.commitmentOut1));
         _tree.insert(HASH_SCHEME, uint256(p.complianceCommitmentOut));
@@ -418,7 +448,9 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         inputs[WithdrawPublicInputs.ATTESTER_REVOCATION_ROOT] = p.attesterRevocationRoot;
         inputs[WithdrawPublicInputs.MIN_ACCEPTED_GENERATION] = bytes32(p.minAcceptedGeneration);
         inputs[WithdrawPublicInputs.PAYLOAD_COMMITMENT] = p.payloadCommitment;
-        PublicInputs.requireCanonical(PUBLIC_INPUT_ENCODING, inputs);
+        PublicInputs.requireCanonical(
+            PUBLIC_INPUT_ENCODING, inputs, WithdrawPublicInputs.ADDRESS_MASK, WithdrawPublicInputs.U64_MASK
+        );
 
         _maybePromotePolicy();
 
@@ -442,6 +474,7 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         nullifiers[p.nullifier] = true;
         nullifiers[p.velocityNullifier] = true;
 
+        _requireTreeRoom(1);
         _tree.insert(HASH_SCHEME, uint256(p.complianceCommitmentOut));
         _recordRoot();
 
@@ -476,7 +509,12 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         inputs[UngatedWithdrawPublicInputs.AMOUNT] = bytes32(p.amount);
         inputs[UngatedWithdrawPublicInputs.RECIPIENT] = bytes32(uint256(uint160(p.recipient)));
         inputs[UngatedWithdrawPublicInputs.COMMITMENT_ROOT] = p.commitmentRoot;
-        PublicInputs.requireCanonical(PUBLIC_INPUT_ENCODING, inputs);
+        PublicInputs.requireCanonical(
+            PUBLIC_INPUT_ENCODING,
+            inputs,
+            UngatedWithdrawPublicInputs.ADDRESS_MASK,
+            UngatedWithdrawPublicInputs.U64_MASK
+        );
 
         _maybePromotePolicy();
 
@@ -551,6 +589,7 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         bytes32 toolchainId
     ) external onlyRole(DEFAULT_ADMIN_ROLE) {
         if (verifier.code.length == 0) revert ZeroAddress();
+        _requireProofSystem(verifier, PROOF_SYSTEM);
         if (activationEpoch <= currentEpoch()) revert ActivationNotFuture();
         uint256 minDelayEpochs = (TIMELOCK_DELAY_SECONDS + EPOCH_SECONDS - 1) / EPOCH_SECONDS;
         if (activationEpoch < currentEpoch() + minDelayEpochs + 1) revert ActivationTooSoon();
@@ -581,8 +620,18 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
 
     function setUngatedWithdrawVerifier(address newVerifier) external onlyRole(DEFAULT_ADMIN_ROLE) {
         if (newVerifier.code.length == 0) revert ZeroAddress();
+        _requireProofSystem(newVerifier, PROOF_SYSTEM);
         ungatedWithdrawVerifier = newVerifier;
         emit UngatedWithdrawVerifierUpdated(newVerifier);
+    }
+
+    /// @notice Owner-only, timelocked, like `setUngatedWithdrawVerifier`. From the next
+    ///         call on, every gated operation checks its registry values against
+    ///         `newRegistry`, so a proof built against the outgoing registry reverts.
+    function setAttestationRegistry(address newRegistry) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        _requireRegistry(newRegistry, HASH_SCHEME, TREE_CAP, EPOCH_SECONDS);
+        attestationRegistry = IAttestationRegistry(newRegistry);
+        emit AttestationRegistryUpdated(newRegistry);
     }
 
     /// @notice Reverts while either pause is active and for one timelock delay
@@ -693,6 +742,66 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
             revert WrongAttesterRevocationRoot();
         }
         if (minAcceptedGeneration_ != attestationRegistry.minAcceptedGeneration()) revert WrongGeneration();
+    }
+
+    /// @dev The insertion cap. One check covers all of an operation's inserts, so a
+    ///      call that would exceed the cap reverts before it hashes any leaf.
+    function _requireTreeRoom(uint256 inserts) internal view {
+        if (TREE_CAP == TreeCap.CircuitDepthV1) {
+            if (_tree.size + inserts > MAX_COMMITMENT_LEAVES) revert CommitmentTreeFull();
+            return;
+        }
+        revert UnknownTreeCap();
+    }
+
+    /// @dev The codes `p.deploymentProfile` fixes. Reverts unless the constructor's codes
+    ///      and the registry's agree with them; returns the profile's tree cap.
+    function _requireProfile(ConstructorParams memory p) private view returns (TreeCap treeCap) {
+        HashScheme hashScheme;
+        PublicInputEncoding encoding;
+        ProofSystem proofSystem;
+        if (p.deploymentProfile == DeploymentProfile.UltraHonkPoseidonV1) {
+            (hashScheme, encoding, proofSystem, treeCap) =
+            (
+                HashScheme.PoseidonBn254V1,
+                PublicInputEncoding.Bn254FieldV1,
+                ProofSystem.UltraHonkV1,
+                TreeCap.CircuitDepthV1
+            );
+        } else if (p.deploymentProfile == DeploymentProfile.Binius64KeccakV1) {
+            (hashScheme, encoding, proofSystem, treeCap) =
+            (
+                HashScheme.KeccakPqspV1,
+                PublicInputEncoding.Bytes32WordsV1,
+                ProofSystem.Binius64R10V1,
+                TreeCap.CircuitDepthV1
+            );
+        } else {
+            revert UnknownDeploymentProfile();
+        }
+        if (p.hashScheme != hashScheme || p.publicInputEncoding != encoding || p.proofSystem != proofSystem) {
+            revert ProfileMismatch();
+        }
+        _requireRegistry(p.attestationRegistry, hashScheme, treeCap, p.epochSeconds);
+    }
+
+    /// @dev Reverts unless `registry` has code and hashes, caps and counts epochs as the
+    ///      pool does. Takes the codes because the constructor cannot read the
+    ///      immutables yet. A mutual reference would make neither contract deployable
+    ///      second, so the pool reads the registry's values and never the reverse.
+    function _requireRegistry(address registry, HashScheme hashScheme, TreeCap treeCap, uint256 epochSeconds)
+        private
+        view
+    {
+        if (registry.code.length == 0) revert ZeroAddress();
+        IAttestationRegistry r = IAttestationRegistry(registry);
+        if (r.HASH_SCHEME() != hashScheme || r.TREE_CAP() != treeCap) revert ProfileMismatch();
+        if (r.EPOCH_SECONDS() != epochSeconds) revert WrongEpochSeconds();
+    }
+
+    /// @dev Takes `system` because the constructor cannot read `PROOF_SYSTEM` yet.
+    function _requireProofSystem(address verifier, ProofSystem system) internal view {
+        if (!servesProofSystem(verifier, system)) revert WrongProofSystem();
     }
 
     /// @dev Called once per operation, after its final insert, so intermediate

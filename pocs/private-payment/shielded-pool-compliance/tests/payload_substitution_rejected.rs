@@ -24,8 +24,8 @@ const TO_BOB: u64 = 2_000_000_000;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_relayer_cannot_substitute_the_encrypted_payload() {
     let stage = Stage::open(base_epoch()).await;
-    let mut alice = TestWallet::new();
-    let bob = TestWallet::new();
+    let mut alice = TestWallet::new(&stage.ctx);
+    let bob = TestWallet::new(&stage.ctx);
     enroll(&stage, &[&alice, &bob]).await;
     mint_and_approve(&stage.harness, &stage.deployment, DEPLOYER, DEPOSIT).await;
 

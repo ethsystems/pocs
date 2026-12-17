@@ -8,6 +8,9 @@ import {AttestationRegistry} from "../src/AttestationRegistry.sol";
 import {MockERC20} from "../src/mocks/MockERC20.sol";
 import {MockCompositeVerifier} from "../src/mocks/MockCompositeVerifier.sol";
 import {MockUltraVerifier} from "../src/mocks/MockUltraVerifier.sol";
+import {HashScheme} from "../src/HashScheme.sol";
+import {PublicInputEncoding} from "../src/PublicInputs.sol";
+import {ProofSystem, TreeCap, DeploymentProfile} from "../src/DeploymentProfile.sol";
 
 /// @notice `PublicInputs.requireCanonical` MUST reject `x + p` for every
 ///         field-typed input on all four entry points, before any other
@@ -35,9 +38,11 @@ contract CanonicalizationTest is Test {
         vm.warp(1000 * EPOCH_SECONDS);
 
         token = new MockERC20("Test Token", "TT", 6);
-        registry = new AttestationRegistry(EPOCH_SECONDS, 7, 1, address(this), address(this), 2);
-        verifier = new MockCompositeVerifier();
-        ungatedVerifier = new MockUltraVerifier();
+        registry = new AttestationRegistry(
+            EPOCH_SECONDS, 7, 1, address(this), address(this), 2, HashScheme.PoseidonBn254V1, TreeCap.CircuitDepthV1
+        );
+        verifier = new MockCompositeVerifier(ProofSystem.UltraHonkV1);
+        ungatedVerifier = new MockUltraVerifier(ProofSystem.UltraHonkV1);
 
         pool = new ShieldedPool(
             ShieldedPool.ConstructorParams({
@@ -57,7 +62,11 @@ contract CanonicalizationTest is Test {
                 timelockController: timelockController,
                 guardian: guardian,
                 curator: curator,
-                committee: committee
+                committee: committee,
+                hashScheme: HashScheme.PoseidonBn254V1,
+                publicInputEncoding: PublicInputEncoding.Bn254FieldV1,
+                proofSystem: ProofSystem.UltraHonkV1,
+                deploymentProfile: DeploymentProfile.UltraHonkPoseidonV1
             })
         );
 
@@ -150,6 +159,17 @@ contract CanonicalizationTest is Test {
     }
 
     // ========== Deposit ==========
+
+    /// @dev The `UltraHonkPoseidonV1` codes, byte for byte.
+    function testConstructorsRecordThePoseidonProfileCodes() public view {
+        assertEq(uint8(pool.DEPLOYMENT_PROFILE()), 1);
+        assertEq(uint8(pool.HASH_SCHEME()), 1);
+        assertEq(uint8(pool.PUBLIC_INPUT_ENCODING()), 1);
+        assertEq(uint8(pool.PROOF_SYSTEM()), 1);
+        assertEq(uint8(pool.TREE_CAP()), 1);
+        assertEq(uint8(registry.HASH_SCHEME()), 1);
+        assertEq(uint8(registry.TREE_CAP()), 1);
+    }
 
     function testDepositRejectsNonCanonicalCommitment() public {
         ShieldedPool.DepositParams memory p = _baseDeposit();

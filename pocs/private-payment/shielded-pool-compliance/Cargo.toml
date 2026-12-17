@@ -26,7 +26,7 @@ barretenberg-rs = { version = "=6.0.0", default-features = false, optional = tru
     "ffi",
 ] }
 k256 = { version = "0.14", features = ["ecdh"] }
-sealring = { version = "0.4.0", features = ["std", "k256"] }
+sealring = { version = "0.4.0", features = ["std", "k256", "xwing"] }
 sha2 = "0.10"
 zeroize = { version = "1", features = ["zeroize_derive"] }
 serde = { version = "1", features = ["derive"] }
@@ -70,6 +70,10 @@ test-mocks = ["shielded-pool-compliance-core/test-mocks"]
 trace = []
 
 [lints.rust]
+# The extension point of tests/common/proof_backend.rs (`CHECKS_REQUESTS`): a crate
+# that includes the harness by path turns on its own `harness-request-check` feature to
+# check each proof request first. This crate never has that feature.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("harness-request-check"))'] }
 private_interfaces = "deny"
 private_bounds = "deny"
 unused_must_use = "deny"
