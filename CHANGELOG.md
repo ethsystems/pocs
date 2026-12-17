@@ -24,6 +24,9 @@ Use `[repo]` for repository-wide changes (CI, templates, docs).
 
 ## Unreleased
 
+### [shielded-pool-compliance]
+- **Fixed**: after `setAttestationRegistry`, a running client fails before proving instead of having its proof reverted after it.
+
 ### [trace-recorder]
 - **Added**: optional `slot` and `context` on a sealed note, for sealring 0.4 suite v2 envelopes with several readers. Existing traces are unchanged.
 - **Added**: an optional `contracts` list in the trace header, so a trace can name each contract it calls by chain and address. Consumers show the label instead of a bare address. Header literals in the PoCs that record traces declare it empty for now.

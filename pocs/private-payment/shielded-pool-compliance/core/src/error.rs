@@ -106,4 +106,6 @@ pub enum ChainError {
     UnknownDeploymentProfile(#[from] UnknownDeploymentProfile),
     #[error("the pool is deployed under {0:?}, not the client's profile")]
     WrongDeploymentProfile(DeploymentProfile),
+    #[error("the pool names another attestation registry; construct a new client")]
+    RegistryReplaced,
 }

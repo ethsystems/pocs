@@ -249,6 +249,7 @@ sol! {
         function withdrawBlocked(WithdrawBlockedParams calldata p) external;
         function claimBlocked(bytes32 nullifier) external;
         function setBlockedDestination(address destination, bool blocked) external;
+        function setAttestationRegistry(address registry) external;
         function setPolicy(
             address verifier,
             bytes32 sourceHash,

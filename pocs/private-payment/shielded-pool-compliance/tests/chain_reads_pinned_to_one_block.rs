@@ -191,3 +191,41 @@ async fn an_attestation_read_pinned_to_a_reorged_block_fails() {
         "{err:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_after_the_registry_is_replaced_fails() {
+    let stage = Stage::open(base_epoch()).await;
+    let provider = stage.harness.provider(DEPLOYER);
+    let before = provider.get_block_number().await.expect("block number");
+    // The copy keeps the registry's immutables, which `setAttestationRegistry` checks.
+    let next = alloy::primitives::Address::repeat_byte(0x42);
+    let code = provider
+        .get_code_at(stage.deployment.registry)
+        .await
+        .expect("code");
+    let _: serde_json::Value = provider
+        .raw_request(Cow::Borrowed("anvil_setCode"), (next, code))
+        .await
+        .expect("anvil_setCode");
+    let pool = IShieldedPool::new(stage.deployment.pool, &provider);
+    let pending = pool
+        .setAttestationRegistry(next)
+        .send()
+        .await
+        .expect("send");
+    pending.get_receipt().await.expect("receipt");
+
+    let err = stage
+        .ctx
+        .rpc
+        .snapshot()
+        .await
+        .expect_err("the registry moved");
+    assert!(matches!(err, ChainError::RegistryReplaced), "{err:?}");
+    stage
+        .ctx
+        .rpc
+        .snapshot_at(before)
+        .await
+        .expect("the old registry at `before`");
+}

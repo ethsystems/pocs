@@ -541,6 +541,17 @@ impl<P: Provider + Clone + Send + Sync + 'static> EthereumRpc<P> {
             hash: Bytes32::from(header.hash),
         };
         let block = BlockId::hash_canonical(B256::from(header.hash));
+        let pool = IShieldedPool::new(self.pool, self.provider.clone());
+        if pool
+            .attestationRegistry()
+            .call()
+            .block(block)
+            .await
+            .map_err(rpc_err)?
+            != self.registry
+        {
+            return Err(ChainError::RegistryReplaced);
+        }
         Ok(ChainSnapshot {
             block: Some(pin),
             epoch: self.epoch_at(block).await?,
