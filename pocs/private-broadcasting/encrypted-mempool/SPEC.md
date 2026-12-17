@@ -1,6 +1,6 @@
 ---
 title: "Encrypted Mempool"
-status: Draft
+status: Paused
 version: 0.1.0
 authors: ["David Núñez"]
 created: 2026-11-06
@@ -10,7 +10,9 @@ ethsystems_approach: "https://github.com/ethsystems/map/blob/master/approaches/a
 
 # Encrypted Mempool on a Permissioned Chain
 
-This file holds the PoC's scope for now. The protocol sections follow once the shared [REQUIREMENTS.md](../REQUIREMENTS.md) is reviewed.
+This file holds the PoC's scope, which applies the shared [REQUIREMENTS.md](../REQUIREMENTS.md).
+
+> **Paused, December 2026.** The protocol sections are not published, and no implementation is planned for now. The design relies on pairing-based threshold encryption. We plan to revisit it when practical post-quantum primitives for encrypted mempools are available.
 
 ## Scope
 

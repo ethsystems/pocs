@@ -1,6 +1,6 @@
 # Private Transaction Broadcasting
 
-> **Status:** Draft
+> **Status:** Draft. The first PoC is paused (December 2026)
 > **Privacy Primitive:** Pre-ordering privacy: a transaction stays sealed until its place in the order is fixed
 
 ## Overview
@@ -16,7 +16,9 @@ What it doesn't show:
 
 | PoC | Description | Location |
 | --- | --- | --- |
-| **Encrypted mempool** | Encrypted mempools on a permissioned BFT chain built on [Commonware](https://github.com/commonwarexyz/monorepo), with EVM execution ([revm](https://github.com/bluealloy/revm)). A sender seals a transaction before submitting it, validators order it without reading it, and a key publisher releases the key once the order is fixed. Tickets and envelopes follow LUCID's format. Three key publishers: the sender, a single operator, and a committee whose key comes from a DKG. The plaintext mempool and a private relay are the baselines. Everything runs in Commonware's deterministic network simulator, and cloud runs at a few committee sizes check its figures. | Planned |
+| **Encrypted mempool** | Encrypted mempools on a permissioned BFT chain built on [Commonware](https://github.com/commonwarexyz/monorepo), with EVM execution ([revm](https://github.com/bluealloy/revm)). A sender seals a transaction before submitting it, validators order it without reading it, and a key publisher releases the key once the order is fixed. Tickets and envelopes follow LUCID's format. Three key publishers: the sender, a single operator, and a committee whose key comes from a DKG. The plaintext mempool and a private relay are the baselines. Everything runs in Commonware's deterministic network simulator, and cloud runs at a few committee sizes check its figures. | Paused. Scope in [encrypted-mempool/SPEC.md](./encrypted-mempool/SPEC.md) |
+
+The encrypted mempool PoC is paused as of December 2026: its protocol design is not published, and no implementation is planned for now. The design relies on pairing-based threshold encryption, and we plan to revisit it when practical post-quantum primitives for encrypted mempools are available.
 
 Batched threshold encryption, which avoids per-round keys, is analysed on paper in the first PoC, and can be a future extension. Encrypted mempools on public Ethereum (LUCID, and designs outside the protocol) are covered in the map approach for now, and could be another PoC later on.
 
@@ -26,7 +28,7 @@ See [REQUIREMENTS.md](./REQUIREMENTS.md) for the requirements every PoC in the g
 
 ## Specifications
 
-- [`encrypted-mempool/SPEC.md`](./encrypted-mempool/SPEC.md): the first PoC's scope; protocol design planned
+- [`encrypted-mempool/SPEC.md`](./encrypted-mempool/SPEC.md): the first PoC's scope. The PoC is paused, and its protocol design is not published
 
 ## Threat Model
 
@@ -48,11 +50,11 @@ What each configuration trusts:
 
 ## Cryptographic Assumptions
 
-Set by each SPEC. The encrypted mempool PoC plans to use pairings on BLS12-381: threshold BLS signatures from a DKG, and identity-based encryption to a future consensus round, opened by a threshold signature on that round, which the validators release once the order is fixed.
+Set by each SPEC. The encrypted mempool PoC, now paused, planned to use pairings on BLS12-381: threshold BLS signatures from a DKG, and identity-based encryption to a future consensus round, opened by a threshold signature on that round, which the validators release once the order is fixed.
 
 ## Known Limitations
 
-TBD with the SPEC.
+Not stated: the first PoC was paused before its protocol design was published.
 
 ## Security Disclaimer
 

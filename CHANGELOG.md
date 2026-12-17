@@ -34,6 +34,7 @@ Use `[repo]` for repository-wide changes (CI, templates, docs).
 - **Changed**: the six live kits move their domain and trace code into a `core/` crate that builds for wasm32, resumes a committed trace and records deterministically; their traces are recorded again, and `scripts/export.sh` builds what a consumer needs.
 
 ### [private-broadcasting]
+- **Changed**: the encrypted mempool PoC is paused. The group README and the scope in `encrypted-mempool/SPEC.md` say so; its protocol design is not published.
 - **Added**: `README.md` and `REQUIREMENTS.md` for private transaction broadcasting. The first PoC is an encrypted mempool on a permissioned chain, with a private relay and a plaintext mempool as baselines; its scope is in `encrypted-mempool/SPEC.md`, whose protocol sections are still to come.
 
 ### [private-mmf]
