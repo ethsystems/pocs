@@ -6,7 +6,9 @@
 use std::path::Path;
 
 use shielded_pool_compliance::{
+    hash::HashScheme,
     policy::{
+        PolicyVersion,
         commit::state_tag,
         reference::ReferencePolicy,
         source_hash::policy_source_hash,
@@ -14,6 +16,9 @@ use shielded_pool_compliance::{
     },
     types::Bytes32,
 };
+
+/// `policy_tag.nr` holds Noir `Field` literals, so it is always Poseidon over BN254.
+const SCHEME: HashScheme = HashScheme::PoseidonBn254V1;
 
 fn manifest_dir() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -38,10 +43,11 @@ fn configured_policy_source_hash(doc: &toml::Value, chain: &str) -> Bytes32 {
 
 #[test]
 fn generated_tag_file_and_deployment_config_agree_with_the_policy_source() {
-    let policy_path = manifest_dir().join("circuits/lib/src/policy.nr");
-    let source_hash = policy_source_hash(&policy_path)
+    let policy_path = manifest_dir().join(PolicyVersion::V1.source_path());
+    let source_hash = policy_source_hash(SCHEME, &policy_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", policy_path.display()));
-    let tag = state_tag::<ReferencePolicy>(source_hash);
+    let tag = state_tag::<ReferencePolicy>(SCHEME, source_hash)
+        .expect("a Poseidon source hash is canonical");
 
     let tag_file_path = manifest_dir().join("circuits/lib/src/policy_tag.nr");
     let tag_file_contents = std::fs::read_to_string(&tag_file_path)
@@ -69,8 +75,7 @@ fn generated_tag_file_and_deployment_config_agree_with_the_policy_source() {
     for chain in ["31337", "11155111"] {
         let configured = configured_policy_source_hash(&doc, chain);
         assert_eq!(
-            Bytes32::from(source_hash),
-            configured,
+            source_hash, configured,
             "deployments.toml [{chain}.bytes32].initial_policy_source_hash disagrees \
              with circuits/lib/src/policy.nr; a regeneration that skipped the config \
              would show up here"

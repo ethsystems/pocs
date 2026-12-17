@@ -99,6 +99,10 @@ mod tests {
     use super::*;
     use crate::domain::keys::SpendingKey;
 
+    const PROFILE: crate::profile::Profile =
+        crate::profile::Profile::ULTRAHONK_POSEIDON_V1;
+    const SCHEME: crate::hash::HashScheme = PROFILE.hash;
+
     struct FixedClock(u64);
     impl Clock for FixedClock {
         fn now_unix(&self) -> u64 {
@@ -111,7 +115,7 @@ mod tests {
         bytes[31] = seed;
         SpendingKey::from_canonical_bytes(bytes)
             .expect("small seed is canonical")
-            .derive_owner_pubkey()
+            .derive_owner_pubkey(SCHEME)
     }
 
     #[test]

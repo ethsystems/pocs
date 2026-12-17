@@ -5,6 +5,7 @@
 //!
 //! v2 is `circuits/upgrade/policy.nr`. The run builds its circuits and verifiers in a
 //! copy of the workspace under `CARGO_TARGET_TMPDIR`, so nothing generated is committed.
+#![cfg(feature = "bb-prover")]
 
 mod common;
 
@@ -28,6 +29,7 @@ use common::{
 use shielded_pool_compliance::{
     adapters::bb_prover::BbProver,
     policy::{
+        PolicyVersion,
         commit::state_tag,
         reference::ReferencePolicy,
         source_hash::policy_source_hash,
@@ -130,14 +132,13 @@ fn build_v2() -> PolicyV2 {
     let circuits = root.join("circuits");
     copy_dir(&project_root().join("circuits"), &circuits);
 
-    let policy = circuits.join("lib/src/policy.nr");
-    std::fs::copy(circuits.join("upgrade/policy.nr"), &policy).expect("swap in v2");
-    let hash = policy_source_hash(&policy).expect("hash v2");
-    std::fs::write(
-        circuits.join("lib/src/policy_tag.nr"),
-        render(hash, state_tag::<ReferencePolicy>(hash)),
-    )
-    .expect("write v2 policy_tag.nr");
+    let policy = root.join(PolicyVersion::V1.source_path());
+    std::fs::copy(root.join(PolicyVersion::V2.source_path()), &policy)
+        .expect("swap in v2");
+    let hash = policy_source_hash(SCHEME, &policy).expect("hash v2");
+    let tag = state_tag::<ReferencePolicy>(SCHEME, hash).expect("canonical v2 hash");
+    std::fs::write(circuits.join("lib/src/policy_tag.nr"), render(hash, tag))
+        .expect("write v2 policy_tag.nr");
 
     let nargo = tool_path("NARGO_PATH", ".nargo/bin/nargo");
     run(Command::new(&nargo)
@@ -178,7 +179,7 @@ fn build_v2() -> PolicyV2 {
     let prover = BbProver::new(nargo, root.clone()).expect("start the v2 backend");
     PolicyV2 {
         root,
-        source_hash: Bytes32::from(hash),
+        source_hash: hash,
         prover,
     }
 }

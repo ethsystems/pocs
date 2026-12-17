@@ -22,6 +22,23 @@ impl AsRef<[u8]> for Bytes32 {
     }
 }
 
+impl From<Bytes32> for [u8; 32] {
+    fn from(value: Bytes32) -> Self {
+        value.0
+    }
+}
+
+/// Big-endian, left-padded: the same bytes as `Bytes32::from(Fr::from(v))`, without
+/// going through a field, so callers that only need the 32-byte public-input word do not
+/// depend on the BN254 scheme.
+impl From<u64> for Bytes32 {
+    fn from(value: u64) -> Self {
+        let mut bytes = [0u8; 32];
+        bytes[24..].copy_from_slice(&value.to_be_bytes());
+        Self(bytes)
+    }
+}
+
 impl fmt::Debug for Bytes32 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Bytes32(0x{})", hex::encode(self.0))
@@ -148,6 +165,15 @@ impl fmt::Display for Address {
     }
 }
 
+/// Big-endian, left-padded to 32 bytes: the same bytes as `Bytes32::from(Fr::from(a))`.
+impl From<Address> for Bytes32 {
+    fn from(value: Address) -> Self {
+        let mut bytes = [0u8; 32];
+        bytes[12..].copy_from_slice(value.as_ref());
+        Self(bytes)
+    }
+}
+
 impl From<Address> for Fr {
     fn from(value: Address) -> Self {
         Fr::from(BigUint::from_bytes_be(value.as_ref()))
@@ -202,6 +228,17 @@ mod tests {
         flags.insert(Flags::FLAG_SINGLE_TX);
         flags.insert(Flags::FLAG_AGGREGATE);
         assert_eq!(flags.as_u64(), 3);
+    }
+
+    #[test]
+    fn word_conversions_match_the_field_path() {
+        for v in [0u64, 1, 0xdead_beef, u64::MAX] {
+            assert_eq!(Bytes32::from(v), Bytes32::from(Fr::from(v)));
+        }
+        for a in [[0u8; 20], [0x11; 20], [0xff; 20]] {
+            let address = Address::from(a);
+            assert_eq!(Bytes32::from(address), Bytes32::from(Fr::from(address)));
+        }
     }
 
     #[test]

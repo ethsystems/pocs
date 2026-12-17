@@ -12,16 +12,15 @@
 
 use std::collections::HashMap;
 
-use ark_bn254::Fr;
-
 use crate::{
+    domain::attestation::AttesterRevocationLeaf,
     error::MerkleError,
+    hash::HashScheme,
     ports::merkle::{
         MerklePath,
         PathStep,
         Side,
     },
-    poseidon::poseidon2,
     types::{
         Address,
         Bytes32,
@@ -33,15 +32,20 @@ const ATTESTER_TREE_CAPACITY: usize = 1 << ATTESTER_TREE_DEPTH;
 
 /// One attester per issued initial pair (SPEC "Attester revocation": `addAttester`
 /// MUST insert the attester's initial `type(uint64).max` pair).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RevocationTree {
+    scheme: HashScheme,
     attesters: Vec<(Address, u64)>,
     revocation_floor: HashMap<Address, u64>,
 }
 
 impl RevocationTree {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(scheme: HashScheme) -> Self {
+        Self {
+            scheme,
+            attesters: Vec::new(),
+            revocation_floor: HashMap::new(),
+        }
     }
 
     pub fn add_attester(&mut self, attester: Address) -> Result<Bytes32, MerkleError> {
@@ -90,12 +94,12 @@ impl RevocationTree {
     }
 
     pub fn root(&self) -> Bytes32 {
-        Bytes32::from(compute_root(&self.attesters))
+        compute_root(self.scheme, &self.attesters)
     }
 
     pub fn proof(&self, attester: Address) -> Result<MerklePath, MerkleError> {
         let pos = self.position_of(attester)?;
-        Ok(compute_proof(&self.attesters, pos))
+        Ok(compute_proof(self.scheme, &self.attesters, pos))
     }
 
     fn position_of(&self, attester: Address) -> Result<usize, MerkleError> {
@@ -106,33 +110,42 @@ impl RevocationTree {
     }
 }
 
-fn leaf_at(attesters: &[(Address, u64)], i: usize) -> Fr {
-    match attesters.get(i) {
-        Some((attester, revoked_at)) => {
-            poseidon2(Fr::from(*attester), Fr::from(*revoked_at))
-        }
-        None => poseidon2(Fr::from(0u64), Fr::from(0u64)),
+/// An empty slot is the leaf of attester `0` revoked at epoch `0`, matching the
+/// contract's empty leaf, `Poseidon1(0, 0)` under `PoseidonBn254V1`.
+fn leaf_at(scheme: HashScheme, attesters: &[(Address, u64)], i: usize) -> Bytes32 {
+    let (attester, revoked_at_epoch) = attesters
+        .get(i)
+        .copied()
+        .unwrap_or((Address::from([0u8; 20]), 0));
+    AttesterRevocationLeaf {
+        attester,
+        revoked_at_epoch,
     }
+    .hash(scheme)
 }
 
-fn compute_root(attesters: &[(Address, u64)]) -> Fr {
-    let mut nodes: Vec<Fr> = (0..ATTESTER_TREE_CAPACITY)
-        .map(|i| leaf_at(attesters, i))
+fn compute_root(scheme: HashScheme, attesters: &[(Address, u64)]) -> Bytes32 {
+    let mut nodes: Vec<Bytes32> = (0..ATTESTER_TREE_CAPACITY)
+        .map(|i| leaf_at(scheme, attesters, i))
         .collect();
     let mut level_size = ATTESTER_TREE_CAPACITY;
     while level_size > 1 {
         let half = level_size / 2;
         for i in 0..half {
-            nodes[i] = poseidon2(nodes[2 * i], nodes[2 * i + 1]);
+            nodes[i] = scheme.hash_node(nodes[2 * i], nodes[2 * i + 1]);
         }
         level_size = half;
     }
     nodes[0]
 }
 
-fn compute_proof(attesters: &[(Address, u64)], leaf_index: usize) -> MerklePath {
-    let mut nodes: Vec<Fr> = (0..ATTESTER_TREE_CAPACITY)
-        .map(|i| leaf_at(attesters, i))
+fn compute_proof(
+    scheme: HashScheme,
+    attesters: &[(Address, u64)],
+    leaf_index: usize,
+) -> MerklePath {
+    let mut nodes: Vec<Bytes32> = (0..ATTESTER_TREE_CAPACITY)
+        .map(|i| leaf_at(scheme, attesters, i))
         .collect();
     let mut steps = Vec::with_capacity(ATTESTER_TREE_DEPTH);
     let mut index = leaf_index;
@@ -145,13 +158,13 @@ fn compute_proof(attesters: &[(Address, u64)], leaf_index: usize) -> MerklePath 
             Side::Right
         };
         steps.push(PathStep {
-            sibling: Bytes32::from(nodes[sibling_index]),
+            sibling: nodes[sibling_index],
             side,
         });
 
         let half = level_size / 2;
         for i in 0..half {
-            nodes[i] = poseidon2(nodes[2 * i], nodes[2 * i + 1]);
+            nodes[i] = scheme.hash_node(nodes[2 * i], nodes[2 * i + 1]);
         }
         level_size = half;
         index /= 2;
@@ -161,7 +174,12 @@ fn compute_proof(attesters: &[(Address, u64)], leaf_index: usize) -> MerklePath 
 
 #[cfg(test)]
 mod tests {
+    use ark_bn254::Fr;
+
     use super::*;
+    use crate::poseidon::poseidon2;
+
+    const SCHEME: HashScheme = HashScheme::PoseidonBn254V1;
 
     fn addr(byte: u8) -> Address {
         Address::from([byte; 20])
@@ -169,14 +187,14 @@ mod tests {
 
     #[test]
     fn add_attester_initializes_revoked_at_to_u64_max() {
-        let mut tree = RevocationTree::new();
+        let mut tree = RevocationTree::new(SCHEME);
         tree.add_attester(addr(1)).expect("add");
         assert_eq!(tree.revoked_at_epoch_of(addr(1)).unwrap(), u64::MAX);
     }
 
     #[test]
     fn add_attester_rejects_a_duplicate() {
-        let mut tree = RevocationTree::new();
+        let mut tree = RevocationTree::new(SCHEME);
         tree.add_attester(addr(1)).expect("first add");
         assert!(matches!(
             tree.add_attester(addr(1)),
@@ -186,7 +204,7 @@ mod tests {
 
     #[test]
     fn root_changes_when_revoked_at_epoch_is_lowered() {
-        let mut tree = RevocationTree::new();
+        let mut tree = RevocationTree::new(SCHEME);
         tree.add_attester(addr(1)).expect("add");
         tree.add_attester(addr(2)).expect("add");
         let before = tree.root();
@@ -197,7 +215,7 @@ mod tests {
 
     #[test]
     fn root_is_unchanged_by_an_unrelated_read() {
-        let mut tree = RevocationTree::new();
+        let mut tree = RevocationTree::new(SCHEME);
         tree.add_attester(addr(1)).expect("add");
         tree.add_attester(addr(2)).expect("add");
         let before = tree.root();
@@ -209,37 +227,36 @@ mod tests {
 
     #[test]
     fn empty_tree_root_is_all_empty_leaves() {
-        let tree = RevocationTree::new();
-        let expected = compute_root(&[]);
-        assert_eq!(tree.root(), Bytes32::from(expected));
+        let tree = RevocationTree::new(SCHEME);
+        assert_eq!(tree.root(), compute_root(SCHEME, &[]));
     }
 
     #[test]
     fn remove_frees_the_slot_so_a_later_add_reuses_the_root_shape() {
-        let mut tree = RevocationTree::new();
+        let mut tree = RevocationTree::new(SCHEME);
         tree.add_attester(addr(1)).expect("add");
         let single = tree.root();
         tree.remove_attester(addr(1)).expect("remove");
-        assert_eq!(tree.root(), RevocationTree::new().root());
+        assert_eq!(tree.root(), RevocationTree::new(SCHEME).root());
         tree.add_attester(addr(1)).expect("re-add");
         assert_eq!(tree.root(), single);
     }
 
     #[test]
     fn remove_then_re_add_preserves_the_revocation_floor() {
-        let mut tree = RevocationTree::new();
+        let mut tree = RevocationTree::new(SCHEME);
         tree.add_attester(addr(1)).expect("add");
         tree.lower_revocation(addr(1), 7).expect("lower");
         tree.remove_attester(addr(1)).expect("remove");
         tree.add_attester(addr(1)).expect("re-add");
 
         assert_eq!(tree.revoked_at_epoch_of(addr(1)).unwrap(), 7);
-        assert_eq!(tree.root(), Bytes32::from(compute_root(&[(addr(1), 7)])));
+        assert_eq!(tree.root(), compute_root(SCHEME, &[(addr(1), 7)]));
     }
 
     #[test]
     fn revocation_tree_full_when_capacity_exceeded() {
-        let mut tree = RevocationTree::new();
+        let mut tree = RevocationTree::new(SCHEME);
         for i in 0..ATTESTER_TREE_CAPACITY as u8 {
             tree.add_attester(addr(i)).expect("add within capacity");
         }
@@ -251,7 +268,7 @@ mod tests {
 
     #[test]
     fn proof_verifies_against_the_tree_root() {
-        let mut tree = RevocationTree::new();
+        let mut tree = RevocationTree::new(SCHEME);
         tree.add_attester(addr(1)).expect("add");
         tree.add_attester(addr(2)).expect("add");
         tree.add_attester(addr(3)).expect("add");
@@ -272,7 +289,7 @@ mod tests {
 
     #[test]
     fn proof_for_unknown_attester_fails() {
-        let tree = RevocationTree::new();
+        let tree = RevocationTree::new(SCHEME);
         assert!(matches!(
             tree.proof(addr(9)),
             Err(MerkleError::AttesterNotFound(_))

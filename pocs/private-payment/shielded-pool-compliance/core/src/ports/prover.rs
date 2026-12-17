@@ -16,6 +16,14 @@ use crate::{
     types::Bytes32,
 };
 
+/// The proof system a `Prover` adapter and the on-chain verifiers speak. Proof bytes
+/// carry no version of their own; the pool routes a proof by verifier address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProofSystem {
+    /// Noir circuits proved with Barretenberg UltraHonk (`adapters::bb_prover`).
+    UltraHonkV1,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Circuit {
     Deposit,

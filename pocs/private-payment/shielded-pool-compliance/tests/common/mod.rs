@@ -53,7 +53,6 @@ use alloy::{
     sol,
     sol_types::SolError,
 };
-use ark_bn254::Fr;
 use rand::{
     SeedableRng,
     rngs::ChaCha20Rng,
@@ -144,6 +143,10 @@ use shielded_pool_compliance_core::{
 };
 
 pub mod proof_backend;
+
+/// The deployment every scenario runs against.
+pub use shielded_pool_compliance_core::scenario::PROFILE;
+pub const SCHEME: shielded_pool_compliance::hash::HashScheme = PROFILE.hash;
 
 use proof_backend::{
     prover,
@@ -583,12 +586,16 @@ impl Ctx {
             .expect("effectivePolicy")
             .sourceHash;
         let source_hash = Bytes32::from(source_hash.0);
-        let tag = Bytes32::from(state_tag::<ReferencePolicy>(
-            Fr::try_from(source_hash).expect("policy source hash is canonical"),
-        ));
+        let tag = state_tag::<ReferencePolicy>(SCHEME, source_hash)
+            .expect("policy source hash is canonical");
 
         Self {
-            rpc: EthereumRpc::new(provider, deployment.pool, deployment.registry),
+            rpc: EthereumRpc::new(
+                provider,
+                deployment.pool,
+                deployment.registry,
+                PROFILE,
+            ),
             audit: EciesAuditEncryptor::new(audit_pubkey, committee_version),
             clock: harness.clock(),
             committee_version,
@@ -620,8 +627,8 @@ impl TestWallet {
         Self::with_keys(
             "unnamed",
             SpendingKey::random(rng),
-            ViewingKey::random(rng),
-            ComplianceViewingKey::random(rng),
+            ViewingKey::random(PROFILE.note_cipher, rng),
+            ComplianceViewingKey::random(PROFILE.note_cipher, rng),
         )
     }
 
@@ -633,11 +640,11 @@ impl TestWallet {
     ) -> Self {
         let commitments_dir = tempfile::tempdir().expect("tempdir");
         let attestations_dir = tempfile::tempdir().expect("tempdir");
-        let commitments =
-            CommitmentTree::open(commitments_dir.path()).expect("open commitment tree");
-        let attestations = AttestationTree::open(attestations_dir.path())
+        let commitments = CommitmentTree::open(SCHEME, commitments_dir.path())
+            .expect("open commitment tree");
+        let attestations = AttestationTree::open(SCHEME, attestations_dir.path())
             .expect("open attestation tree");
-        let owner = spending_key.derive_owner_pubkey();
+        let owner = spending_key.derive_owner_pubkey(SCHEME);
         let viewing_pubkey = viewing_key.public_key();
 
         Self {
@@ -652,6 +659,7 @@ impl TestWallet {
                     compliance_viewing_key,
                     viewing_key,
                 },
+                PROFILE,
             ),
             spending_key,
             owner,
@@ -1280,7 +1288,7 @@ pub async fn observed_payload_elements(
     blobs
         .into_iter()
         .flat_map(|(_, bytes)| {
-            Payload::decode(&bytes)
+            Payload::decode(PROFILE.payload, &bytes)
                 .expect("pool emitted a well-formed payload")
                 .elements()
                 .to_vec()
@@ -1375,7 +1383,7 @@ pub fn cohort_with(members: &[OwnerPubkey], size: usize) -> Vec<OwnerPubkey> {
     let rng = &mut ChaCha20Rng::seed_from_u64(0xc0407);
     let mut subjects: Vec<OwnerPubkey> = members.to_vec();
     while subjects.len() < size {
-        subjects.push(SpendingKey::random(rng).derive_owner_pubkey());
+        subjects.push(SpendingKey::random(rng).derive_owner_pubkey(SCHEME));
     }
     subjects
 }

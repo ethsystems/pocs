@@ -54,20 +54,20 @@ impl Policy for ReferencePolicy {
 
 #[cfg(test)]
 mod tests {
-    use ark_bn254::Fr;
-
     use super::*;
+    use crate::types::Bytes32;
 
     fn tx(value_out: u64) -> TxFacts {
+        let zero = Bytes32::from(0u64);
         TxFacts {
             epoch: 0,
             seq: 0,
-            token: Fr::from(0u64),
-            subject: Fr::from(0u64),
-            counterparty: [Fr::from(0u64); 2],
+            token: zero,
+            subject: zero,
+            counterparty: [zero; 2],
             value_in: 0,
             value_out,
-            exit: Fr::from(0u64),
+            exit: zero,
         }
     }
 

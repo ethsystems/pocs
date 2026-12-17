@@ -7,14 +7,6 @@
 use std::fmt;
 
 use ark_bn254::Fr;
-use k256::{
-    PublicKey as K256PublicKey,
-    SecretKey as K256SecretKey,
-    elliptic_curve::{
-        Generate,
-        sec1::ToSec1Point,
-    },
-};
 use rand::CryptoRng;
 use zeroize::{
     Zeroize,
@@ -22,8 +14,15 @@ use zeroize::{
 };
 
 use crate::{
-    crypto::encryption,
+    crypto::encryption::{
+        self,
+        AuditCipher,
+        NoteCipher,
+        PublicKey,
+        SecretKey,
+    },
     error::CryptoError,
+    hash::HashScheme,
     poseidon::poseidon1,
     types::Bytes32,
 };
@@ -63,8 +62,12 @@ impl SpendingKey {
     }
 
     /// SPEC "Compliance note": `owner_pubkey = Poseidon1(spending_key)`.
-    pub fn derive_owner_pubkey(&self) -> OwnerPubkey {
-        OwnerPubkey(Bytes32::from(poseidon1(self.field())))
+    pub fn derive_owner_pubkey(&self, scheme: HashScheme) -> OwnerPubkey {
+        match scheme {
+            HashScheme::PoseidonBn254V1 => {
+                OwnerPubkey(Bytes32::from(poseidon1(self.field())))
+            }
+        }
     }
 }
 
@@ -88,10 +91,10 @@ impl OwnerPubkey {
 }
 
 macro_rules! ecies_keypair {
-    ($secret:ident, $public:ident, $doc:expr) => {
+    ($secret:ident, $public:ident, $cipher:ty, $doc:expr) => {
         #[doc = $doc]
         #[derive(Clone)]
-        pub struct $secret(K256SecretKey);
+        pub struct $secret(SecretKey);
 
         impl fmt::Debug for $secret {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -100,15 +103,18 @@ macro_rules! ecies_keypair {
         }
 
         impl $secret {
-            /// Matches the sibling `shielded-pool` PoC's key generation.
-            pub fn random(rng: &mut impl CryptoRng) -> Self {
-                Self(K256SecretKey::generate_from_rng(rng))
+            /// Under `SealringK256V1`, matches the sibling `shielded-pool` PoC's key
+            /// generation.
+            pub fn random(cipher: $cipher, rng: &mut impl CryptoRng) -> Self {
+                Self(SecretKey::generate(cipher.into(), rng))
             }
 
-            pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
-                K256SecretKey::from_slice(bytes)
-                    .map(Self)
-                    .map_err(|_| CryptoError::MalformedCiphertext)
+            /// Under `SealringK256V1`, a 32-byte big-endian secp256k1 scalar.
+            pub fn from_bytes(
+                cipher: $cipher,
+                bytes: &[u8],
+            ) -> Result<Self, CryptoError> {
+                SecretKey::from_bytes(cipher.into(), bytes).map(Self)
             }
 
             pub fn public_key(&self) -> $public {
@@ -125,25 +131,28 @@ macro_rules! ecies_keypair {
         }
 
         #[derive(Clone, PartialEq, Eq)]
-        pub struct $public(K256PublicKey);
+        pub struct $public(PublicKey);
 
         impl fmt::Debug for $public {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.debug_tuple(stringify!($public))
-                    .field(&hex::encode(self.to_sec1_bytes()))
+                    .field(&hex::encode(self.to_bytes()))
                     .finish()
             }
         }
 
         impl $public {
-            pub fn from_sec1_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
-                K256PublicKey::from_sec1_bytes(bytes)
-                    .map(Self)
-                    .map_err(|_| CryptoError::MalformedCiphertext)
+            /// Under `SealringK256V1`, a SEC1 point, compressed or not.
+            pub fn from_bytes(
+                cipher: $cipher,
+                bytes: &[u8],
+            ) -> Result<Self, CryptoError> {
+                PublicKey::from_bytes(cipher.into(), bytes).map(Self)
             }
 
-            pub fn to_sec1_bytes(&self) -> Vec<u8> {
-                self.0.to_sec1_point(true).as_bytes().to_vec()
+            /// Under `SealringK256V1`, the compressed SEC1 point.
+            pub fn to_bytes(&self) -> Vec<u8> {
+                self.0.to_bytes()
             }
 
             pub fn encrypt(
@@ -161,12 +170,14 @@ macro_rules! ecies_keypair {
 ecies_keypair!(
     ViewingKey,
     ViewingPubkey,
+    NoteCipher,
     "Decrypts `0x01` value-note payload elements. Mirrors the parent PoC's incoming \
      viewing key."
 );
 ecies_keypair!(
     ComplianceViewingKey,
     ComplianceViewingPubkey,
+    NoteCipher,
     "Decrypts `0x02` compliance-note elements addressed to the note's own owner. SPEC \
      \"Audit Channel\": derived outside the ordinary incoming-viewing branch, since a \
      compliance note under that branch would turn any value-note grant into a \
@@ -175,6 +186,7 @@ ecies_keypair!(
 ecies_keypair!(
     AuditViewingKey,
     AuditViewingPubkey,
+    AuditCipher,
     "Decrypts `0x03` compliance-note elements addressed to the audit committee. This \
      PoC uses a single key pair (`t = n = 1`) as a deliberate, documented stand-in for \
      the SPEC's `SHOULD` of Silent Threshold Encryption; see the README's \
@@ -192,17 +204,22 @@ pub fn random_salt(rng: &mut impl CryptoRng) -> Bytes32 {
 mod tests {
     use super::*;
 
+    const SCHEME: HashScheme = HashScheme::PoseidonBn254V1;
+
     #[test]
     fn spending_key_derivation_is_deterministic() {
         let sk = SpendingKey::random(&mut rand::rng());
-        assert_eq!(sk.derive_owner_pubkey(), sk.derive_owner_pubkey());
+        assert_eq!(
+            sk.derive_owner_pubkey(SCHEME),
+            sk.derive_owner_pubkey(SCHEME)
+        );
     }
 
     #[test]
     fn distinct_spending_keys_derive_distinct_pubkeys() {
         let a = SpendingKey::random(&mut rand::rng());
         let b = SpendingKey::random(&mut rand::rng());
-        assert_ne!(a.derive_owner_pubkey(), b.derive_owner_pubkey());
+        assert_ne!(a.derive_owner_pubkey(SCHEME), b.derive_owner_pubkey(SCHEME));
     }
 
     #[test]
@@ -213,10 +230,11 @@ mod tests {
 
     #[test]
     fn viewing_key_round_trips_public_key_bytes() {
-        let vk = ViewingKey::random(&mut rand::rng());
+        let vk = ViewingKey::random(NoteCipher::SealringK256V1, &mut rand::rng());
         let pk = vk.public_key();
-        let bytes = pk.to_sec1_bytes();
-        let recovered = ViewingPubkey::from_sec1_bytes(&bytes).expect("valid SEC1 bytes");
+        let bytes = pk.to_bytes();
+        let recovered = ViewingPubkey::from_bytes(NoteCipher::SealringK256V1, &bytes)
+            .expect("valid SEC1 bytes");
         assert_eq!(pk, recovered);
     }
 
@@ -225,12 +243,10 @@ mod tests {
         // Same underlying k256 machinery, but distinct nominal types: a
         // ComplianceViewingPubkey cannot be passed where an AuditViewingPubkey is
         // expected, even though both wrap a k256::PublicKey.
-        let cvk = ComplianceViewingKey::random(&mut rand::rng());
-        let avk = AuditViewingKey::random(&mut rand::rng());
-        assert_ne!(
-            cvk.public_key().to_sec1_bytes(),
-            avk.public_key().to_sec1_bytes()
-        );
+        let cvk =
+            ComplianceViewingKey::random(NoteCipher::SealringK256V1, &mut rand::rng());
+        let avk = AuditViewingKey::random(AuditCipher::SealringK256V1, &mut rand::rng());
+        assert_ne!(cvk.public_key().to_bytes(), avk.public_key().to_bytes());
     }
 
     #[test]

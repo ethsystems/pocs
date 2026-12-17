@@ -7,6 +7,7 @@ use rand::CryptoRng;
 
 use crate::{
     error::CryptoError,
+    hash::HashScheme,
     poseidon::{
         poseidon2,
         poseidon4,
@@ -79,17 +80,30 @@ impl Note {
         self.amount == 0
     }
 
-    pub fn commitment(&self) -> Result<Bytes32, CryptoError> {
-        let owner = self.owner_pubkey.field()?;
-        let salt = Fr::try_from(self.salt)?;
-        let hash = poseidon4(Fr::from(self.token), Fr::from(self.amount), owner, salt);
-        Ok(Bytes32::from(hash))
+    pub fn commitment(&self, scheme: HashScheme) -> Result<Bytes32, CryptoError> {
+        match scheme {
+            HashScheme::PoseidonBn254V1 => {
+                let owner = self.owner_pubkey.field()?;
+                let salt = Fr::try_from(self.salt)?;
+                let hash =
+                    poseidon4(Fr::from(self.token), Fr::from(self.amount), owner, salt);
+                Ok(Bytes32::from(hash))
+            }
+        }
     }
 
-    pub fn nullifier(&self, spending_key: &SpendingKey) -> Result<Bytes32, CryptoError> {
-        let commitment = Fr::try_from(self.commitment()?)?;
-        let hash = poseidon2(commitment, spending_key.field());
-        Ok(Bytes32::from(hash))
+    pub fn nullifier(
+        &self,
+        scheme: HashScheme,
+        spending_key: &SpendingKey,
+    ) -> Result<Bytes32, CryptoError> {
+        let commitment = self.commitment(scheme)?;
+        match scheme {
+            HashScheme::PoseidonBn254V1 => {
+                let hash = poseidon2(Fr::try_from(commitment)?, spending_key.field());
+                Ok(Bytes32::from(hash))
+            }
+        }
     }
 }
 
@@ -97,9 +111,11 @@ impl Note {
 mod tests {
     use super::*;
 
+    const SCHEME: HashScheme = HashScheme::PoseidonBn254V1;
+
     fn subject() -> (SpendingKey, OwnerPubkey) {
         let sk = SpendingKey::random(&mut rand::rng());
-        let pk = sk.derive_owner_pubkey();
+        let pk = sk.derive_owner_pubkey(SCHEME);
         (sk, pk)
     }
 
@@ -109,7 +125,7 @@ mod tests {
         let salt = Bytes32::from([0u8; 32]);
         let a = Note::with_salt(Address::from([1u8; 20]), 1000, pk, salt);
         let b = Note::with_salt(Address::from([1u8; 20]), 1000, pk, salt);
-        assert_eq!(a.commitment().unwrap(), b.commitment().unwrap());
+        assert_eq!(a.commitment(SCHEME).unwrap(), b.commitment(SCHEME).unwrap());
     }
 
     #[test]
@@ -117,14 +133,17 @@ mod tests {
         let (_, pk) = subject();
         let a = Note::new(Address::from([1u8; 20]), 1000, pk, &mut rand::rng());
         let b = Note::new(Address::from([1u8; 20]), 1000, pk, &mut rand::rng());
-        assert_ne!(a.commitment().unwrap(), b.commitment().unwrap());
+        assert_ne!(a.commitment(SCHEME).unwrap(), b.commitment(SCHEME).unwrap());
     }
 
     #[test]
     fn nullifier_is_deterministic_for_the_same_spending_key() {
         let (sk, pk) = subject();
         let note = Note::new(Address::from([1u8; 20]), 1000, pk, &mut rand::rng());
-        assert_eq!(note.nullifier(&sk).unwrap(), note.nullifier(&sk).unwrap());
+        assert_eq!(
+            note.nullifier(SCHEME, &sk).unwrap(),
+            note.nullifier(SCHEME, &sk).unwrap()
+        );
     }
 
     #[test]

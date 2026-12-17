@@ -18,6 +18,7 @@ use crate::{
     CN_TAG,
     VN_TAG,
     error::CryptoError,
+    hash::HashScheme,
     policy::{
         Policy,
         commit::commit as policy_commit,
@@ -51,18 +52,22 @@ pub struct Facts {
 }
 
 impl Facts {
-    pub fn hash(&self) -> Result<Bytes32, CryptoError> {
-        let c0 = Fr::try_from(self.counterparty[0])?;
-        let c1 = Fr::try_from(self.counterparty[1])?;
-        let exit = Fr::try_from(self.exit)?;
-        let hash = poseidon5(
-            c0,
-            Fr::from(self.amount_out[0]),
-            c1,
-            Fr::from(self.amount_out[1]),
-            exit,
-        );
-        Ok(Bytes32::from(hash))
+    pub fn hash(&self, scheme: HashScheme) -> Result<Bytes32, CryptoError> {
+        match scheme {
+            HashScheme::PoseidonBn254V1 => {
+                let c0 = Fr::try_from(self.counterparty[0])?;
+                let c1 = Fr::try_from(self.counterparty[1])?;
+                let exit = Fr::try_from(self.exit)?;
+                let hash = poseidon5(
+                    c0,
+                    Fr::from(self.amount_out[0]),
+                    c1,
+                    Fr::from(self.amount_out[1]),
+                    exit,
+                );
+                Ok(Bytes32::from(hash))
+            }
+        }
     }
 }
 
@@ -81,20 +86,24 @@ impl StateCommitment {
     /// computed by the caller so this function stays free of file I/O.
     pub fn hash<P: Policy>(
         &self,
+        scheme: HashScheme,
         tag: Bytes32,
         state: &P::State,
     ) -> Result<Bytes32, CryptoError> {
-        let tag_fr = Fr::try_from(tag)?;
-        let commit_fr = policy_commit::<P>(tag_fr, state);
-        let facts_fr = Fr::try_from(self.facts.hash()?)?;
-        let hash = poseidon5(
-            Fr::from(self.epoch.0),
-            Fr::from(self.seq.0),
-            commit_fr,
-            Fr::from(self.flags.as_u64()),
-            facts_fr,
-        );
-        Ok(Bytes32::from(hash))
+        let commit = policy_commit::<P>(scheme, tag, state)?;
+        let facts = self.facts.hash(scheme)?;
+        match scheme {
+            HashScheme::PoseidonBn254V1 => {
+                let hash = poseidon5(
+                    Fr::from(self.epoch.0),
+                    Fr::from(self.seq.0),
+                    Fr::try_from(commit)?,
+                    Fr::from(self.flags.as_u64()),
+                    Fr::try_from(facts)?,
+                );
+                Ok(Bytes32::from(hash))
+            }
+        }
     }
 }
 
@@ -140,20 +149,28 @@ impl<P: Policy> core::fmt::Debug for ComplianceNote<P> {
 }
 
 impl<P: Policy> ComplianceNote<P> {
-    pub fn state_commitment(&self, tag: Bytes32) -> Result<Bytes32, CryptoError> {
+    pub fn state_commitment(
+        &self,
+        scheme: HashScheme,
+        tag: Bytes32,
+    ) -> Result<Bytes32, CryptoError> {
         StateCommitment {
             epoch: self.epoch,
             seq: self.seq,
             flags: self.flags,
             facts: self.facts,
         }
-        .hash::<P>(tag, &self.state)
+        .hash::<P>(scheme, tag, &self.state)
     }
 
     /// `CN = Poseidon1(CN_TAG, owner_pubkey, state, salt)`.
-    pub fn commitment(&self, tag: Bytes32) -> Result<Bytes32, CryptoError> {
-        let state = self.state_commitment(tag)?;
-        compliance_commitment(self.owner_pubkey, state, self.salt)
+    pub fn commitment(
+        &self,
+        scheme: HashScheme,
+        tag: Bytes32,
+    ) -> Result<Bytes32, CryptoError> {
+        let state = self.state_commitment(scheme, tag)?;
+        compliance_commitment(scheme, self.owner_pubkey, state, self.salt)
     }
 }
 
@@ -161,15 +178,20 @@ impl<P: Policy> ComplianceNote<P> {
 /// (e.g. the auditor) that already hold a recomputed `state` hash and do not need to
 /// reconstruct a full `ComplianceNote`.
 pub fn compliance_commitment(
+    scheme: HashScheme,
     owner_pubkey: OwnerPubkey,
     state: Bytes32,
     salt: Bytes32,
 ) -> Result<Bytes32, CryptoError> {
-    let owner = owner_pubkey.field()?;
-    let state_fr = Fr::try_from(state)?;
-    let salt_fr = Fr::try_from(salt)?;
-    let hash = poseidon4(*CN_TAG, owner, state_fr, salt_fr);
-    Ok(Bytes32::from(hash))
+    match scheme {
+        HashScheme::PoseidonBn254V1 => {
+            let owner = owner_pubkey.field()?;
+            let state_fr = Fr::try_from(state)?;
+            let salt_fr = Fr::try_from(salt)?;
+            let hash = poseidon4(*CN_TAG, owner, state_fr, salt_fr);
+            Ok(Bytes32::from(hash))
+        }
+    }
 }
 
 /// SPEC "Velocity nullifier": `vn = Poseidon1(VN_TAG, spending_key, epoch, seq)`. An
@@ -179,14 +201,20 @@ pub fn compliance_commitment(
 pub struct VelocityNullifier(pub Bytes32);
 
 impl VelocityNullifier {
-    pub fn derive(spending_key: &SpendingKey, epoch: Epoch, seq: Seq) -> Self {
-        let hash = poseidon4(
-            *VN_TAG,
-            spending_key.field(),
-            Fr::from(epoch.0),
-            Fr::from(seq.0),
-        );
-        Self(Bytes32::from(hash))
+    pub fn derive(
+        scheme: HashScheme,
+        spending_key: &SpendingKey,
+        epoch: Epoch,
+        seq: Seq,
+    ) -> Self {
+        match scheme {
+            HashScheme::PoseidonBn254V1 => Self(Bytes32::from(poseidon4(
+                *VN_TAG,
+                spending_key.field(),
+                Fr::from(epoch.0),
+                Fr::from(seq.0),
+            ))),
+        }
     }
 }
 
@@ -195,23 +223,24 @@ mod tests {
     use super::*;
     use crate::policy::reference::ReferencePolicy;
 
+    const SCHEME: HashScheme = HashScheme::PoseidonBn254V1;
+
     fn owner() -> OwnerPubkey {
-        SpendingKey::random(&mut rand::rng()).derive_owner_pubkey()
+        SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME)
     }
 
     fn no_counterparty_facts() -> Facts {
         Facts {
-            counterparty: [*crate::NO_COUNTERPARTY, *crate::NO_COUNTERPARTY]
-                .map(Bytes32::from),
+            counterparty: [*crate::NO_COUNTERPARTY; 2],
             amount_out: [500, 0],
-            exit: Bytes32::from(*crate::NO_EXIT),
+            exit: *crate::NO_EXIT,
         }
     }
 
     #[test]
     fn facts_hash_is_deterministic() {
         let f = no_counterparty_facts();
-        assert_eq!(f.hash().unwrap(), f.hash().unwrap());
+        assert_eq!(f.hash(SCHEME).unwrap(), f.hash(SCHEME).unwrap());
     }
 
     #[test]
@@ -226,7 +255,10 @@ mod tests {
             facts: no_counterparty_facts(),
         };
         let tag = Bytes32::from([9u8; 32]);
-        assert_eq!(note.commitment(tag).unwrap(), note.commitment(tag).unwrap());
+        assert_eq!(
+            note.commitment(SCHEME, tag).unwrap(),
+            note.commitment(SCHEME, tag).unwrap()
+        );
     }
 
     #[test]
@@ -244,24 +276,24 @@ mod tests {
         salted.salt = Bytes32::from([8u8; 32]);
         let tag = Bytes32::from([9u8; 32]);
         assert_ne!(
-            base.commitment(tag).unwrap(),
-            salted.commitment(tag).unwrap()
+            base.commitment(SCHEME, tag).unwrap(),
+            salted.commitment(SCHEME, tag).unwrap()
         );
     }
 
     #[test]
     fn velocity_nullifier_is_deterministic() {
         let sk = SpendingKey::random(&mut rand::rng());
-        let a = VelocityNullifier::derive(&sk, Epoch(100), Seq(3));
-        let b = VelocityNullifier::derive(&sk, Epoch(100), Seq(3));
+        let a = VelocityNullifier::derive(SCHEME, &sk, Epoch(100), Seq(3));
+        let b = VelocityNullifier::derive(SCHEME, &sk, Epoch(100), Seq(3));
         assert_eq!(a, b);
     }
 
     #[test]
     fn velocity_nullifier_differs_across_seq() {
         let sk = SpendingKey::random(&mut rand::rng());
-        let a = VelocityNullifier::derive(&sk, Epoch(100), Seq(0));
-        let b = VelocityNullifier::derive(&sk, Epoch(100), Seq(1));
+        let a = VelocityNullifier::derive(SCHEME, &sk, Epoch(100), Seq(0));
+        let b = VelocityNullifier::derive(SCHEME, &sk, Epoch(100), Seq(1));
         assert_ne!(a, b);
     }
 }

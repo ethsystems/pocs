@@ -13,6 +13,7 @@ use num_bigint::BigUint;
 
 use crate::{
     error::CryptoError,
+    hash::HashScheme,
     types::Bytes32,
 };
 
@@ -58,26 +59,43 @@ pub struct PayloadElement {
     pub ciphertext: Vec<u8>,
 }
 
+/// The byte layout of `encryptedNotes`. The bytes carry no version of their own, so
+/// both ends of the calldata agree on the format out of band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PayloadFormat {
+    /// `[u32 element count]` then, per element, `[tag u8][committee_version u64 if
+    /// tag == 0x03][ciphertext len u32][ciphertext bytes]`, all integers big-endian.
+    V1,
+}
+
 /// A gated operation's full `encryptedNotes` payload: one value-note element per
 /// output plus the two compliance-note elements.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Payload(Vec<PayloadElement>);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Payload {
+    format: PayloadFormat,
+    elements: Vec<PayloadElement>,
+}
 
 impl Payload {
-    pub fn new(elements: Vec<PayloadElement>) -> Self {
-        Self(elements)
+    pub fn new(format: PayloadFormat, elements: Vec<PayloadElement>) -> Self {
+        Self { format, elements }
     }
 
     pub fn elements(&self) -> &[PayloadElement] {
-        &self.0
+        &self.elements
     }
 
-    /// `[u32 element count]` then, per element, `[tag u8][committee_version u64 if
-    /// tag == 0x03][ciphertext len u32][ciphertext bytes]`.
+    /// The `encryptedNotes` bytes, laid out per [`PayloadFormat`].
     pub fn encode(&self) -> Vec<u8> {
+        match self.format {
+            PayloadFormat::V1 => self.encode_v1(),
+        }
+    }
+
+    fn encode_v1(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&(self.0.len() as u32).to_be_bytes());
-        for element in &self.0 {
+        out.extend_from_slice(&(self.elements.len() as u32).to_be_bytes());
+        for element in &self.elements {
             out.push(element.kind.tag());
             if let PayloadKind::ComplianceNoteToCommittee { committee_version } =
                 element.kind
@@ -93,17 +111,30 @@ impl Payload {
     /// The value the contract recomputes and checks against the `payload_commitment`
     /// public input before accepting a `deposit`/`transfer`/`withdraw` proof: binding
     /// this into the public inputs is what stops a relayer from substituting arbitrary
-    /// bytes for `encryptedNotes` while the proof still verifies.
-    pub fn commitment(&self) -> Bytes32 {
+    /// bytes for `encryptedNotes` while the proof still verifies. Under
+    /// `PoseidonBn254V1` it is `keccak256(encryptedNotes) mod p`, reduced so the word
+    /// is a field element.
+    pub fn commitment(&self, scheme: HashScheme) -> Bytes32 {
         let digest = keccak256(self.encode());
-        let reduced = BigUint::from_bytes_be(digest.as_slice()) % &*crate::BN254_MODULUS;
-        let mut bytes = [0u8; 32];
-        let reduced_be = reduced.to_bytes_be();
-        bytes[32 - reduced_be.len()..].copy_from_slice(&reduced_be);
-        Bytes32::from(bytes)
+        match scheme {
+            HashScheme::PoseidonBn254V1 => {
+                let reduced =
+                    BigUint::from_bytes_be(digest.as_slice()) % &*crate::BN254_MODULUS;
+                let mut bytes = [0u8; 32];
+                let reduced_be = reduced.to_bytes_be();
+                bytes[32 - reduced_be.len()..].copy_from_slice(&reduced_be);
+                Bytes32::from(bytes)
+            }
+        }
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, CryptoError> {
+    pub fn decode(format: PayloadFormat, bytes: &[u8]) -> Result<Self, CryptoError> {
+        match format {
+            PayloadFormat::V1 => Self::decode_v1(bytes),
+        }
+    }
+
+    fn decode_v1(bytes: &[u8]) -> Result<Self, CryptoError> {
         let mut cursor = Cursor::new(bytes);
         let count = cursor.read_u32()?;
         // Every element needs at least a 1-byte tag and a 4-byte ciphertext length, so an
@@ -127,7 +158,7 @@ impl Payload {
             let ciphertext = cursor.read_bytes(len)?.to_vec();
             elements.push(PayloadElement { kind, ciphertext });
         }
-        Ok(Self(elements))
+        Ok(Self::new(PayloadFormat::V1, elements))
     }
 }
 
@@ -183,27 +214,33 @@ impl<'a> Cursor<'a> {
 mod tests {
     use super::*;
 
+    const FORMAT: PayloadFormat = PayloadFormat::V1;
+
     #[test]
     fn round_trips_a_three_element_list_with_committee_version_on_the_0x03_element() {
-        let payload = Payload::new(vec![
-            PayloadElement {
-                kind: PayloadKind::ValueNote,
-                ciphertext: vec![0xaa; 12],
-            },
-            PayloadElement {
-                kind: PayloadKind::ComplianceNoteToOwner,
-                ciphertext: vec![0xbb; 20],
-            },
-            PayloadElement {
-                kind: PayloadKind::ComplianceNoteToCommittee {
-                    committee_version: 7,
+        let payload = Payload::new(
+            FORMAT,
+            vec![
+                PayloadElement {
+                    kind: PayloadKind::ValueNote,
+                    ciphertext: vec![0xaa; 12],
                 },
-                ciphertext: vec![0xcc; 30],
-            },
-        ]);
+                PayloadElement {
+                    kind: PayloadKind::ComplianceNoteToOwner,
+                    ciphertext: vec![0xbb; 20],
+                },
+                PayloadElement {
+                    kind: PayloadKind::ComplianceNoteToCommittee {
+                        committee_version: 7,
+                    },
+                    ciphertext: vec![0xcc; 30],
+                },
+            ],
+        );
 
         let bytes = payload.encode();
-        let decoded = Payload::decode(&bytes).expect("well-formed payload decodes");
+        let decoded =
+            Payload::decode(FORMAT, &bytes).expect("well-formed payload decodes");
 
         assert_eq!(decoded, payload);
         assert_eq!(decoded.elements()[0].kind, PayloadKind::ValueNote);
@@ -221,20 +258,23 @@ mod tests {
 
     #[test]
     fn empty_payload_round_trips() {
-        let payload = Payload::default();
+        let payload = Payload::new(FORMAT, vec![]);
         let bytes = payload.encode();
-        assert_eq!(Payload::decode(&bytes).unwrap(), payload);
+        assert_eq!(Payload::decode(FORMAT, &bytes).unwrap(), payload);
     }
 
     #[test]
     fn decode_rejects_truncated_bytes() {
-        let payload = Payload::new(vec![PayloadElement {
-            kind: PayloadKind::ValueNote,
-            ciphertext: vec![0xaa; 12],
-        }]);
+        let payload = Payload::new(
+            FORMAT,
+            vec![PayloadElement {
+                kind: PayloadKind::ValueNote,
+                ciphertext: vec![0xaa; 12],
+            }],
+        );
         let mut bytes = payload.encode();
         bytes.truncate(bytes.len() - 1);
-        assert!(Payload::decode(&bytes).is_err());
+        assert!(Payload::decode(FORMAT, &bytes).is_err());
     }
 
     #[test]
@@ -242,7 +282,7 @@ mod tests {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&1u32.to_be_bytes());
         bytes.push(0x04);
-        assert!(Payload::decode(&bytes).is_err());
+        assert!(Payload::decode(FORMAT, &bytes).is_err());
     }
 
     #[test]
@@ -250,9 +290,20 @@ mod tests {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&u32::MAX.to_be_bytes());
         assert!(matches!(
-            Payload::decode(&bytes),
+            Payload::decode(FORMAT, &bytes),
             Err(CryptoError::MalformedCiphertext)
         ));
+    }
+
+    /// Pins `PoseidonBn254V1`'s `keccak256(encryptedNotes) mod p` for the empty
+    /// payload, the four bytes `00000000`.
+    #[test]
+    fn poseidon_commitment_of_the_empty_payload_is_keccak_mod_p() {
+        let payload = Payload::new(FORMAT, vec![]);
+        assert_eq!(
+            hex::encode(payload.commitment(HashScheme::PoseidonBn254V1)),
+            "27563c5ad3a8f31273f535a145b9aa435698bd9b5a02906c54db63fb0bd32448"
+        );
     }
 
     #[test]

@@ -18,8 +18,10 @@ pub use shielded_pool_compliance_core::{
     crypto,
     domain,
     error,
+    hash,
     policy,
     ports,
+    profile,
     types,
     wallet,
 };

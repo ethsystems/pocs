@@ -74,19 +74,31 @@ library UngatedWithdrawPublicInputs {
     uint256 internal constant LENGTH = 5;
 }
 
+/// @notice Mirrors the Rust `domain::public_inputs::PublicInputEncoding`: how a public
+///         input word maps onto the verifier's field. Code 0 is invalid.
+enum PublicInputEncoding {
+    Invalid,
+    Bn254FieldV1
+}
+
 /// @notice Shared canonicality check for every entry point's public inputs.
 library PublicInputs {
     uint256 internal constant BN254_MODULUS =
         21888242871839275222246405745257275088548364400416034343698204186575808495617;
 
     error NonCanonicalInput();
+    error UnknownPublicInputEncoding();
 
     /// @notice `2^256 / p` is about 5.29, so a prover submitting `vn + p` presents the
     ///         same field element to the verifier and an unseen key to the
     ///         `nullifiers` mapping, forking a compliance chain at a repeated `seq`.
-    function requireCanonical(bytes32[] memory inputs) internal pure {
-        for (uint256 i = 0; i < inputs.length; i++) {
-            if (uint256(inputs[i]) >= BN254_MODULUS) revert NonCanonicalInput();
+    function requireCanonical(PublicInputEncoding encoding, bytes32[] memory inputs) internal pure {
+        if (encoding == PublicInputEncoding.Bn254FieldV1) {
+            for (uint256 i = 0; i < inputs.length; i++) {
+                if (uint256(inputs[i]) >= BN254_MODULUS) revert NonCanonicalInput();
+            }
+            return;
         }
+        revert UnknownPublicInputEncoding();
     }
 }

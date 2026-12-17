@@ -6,13 +6,20 @@ use serde::{
     Serialize,
 };
 
-use crate::domain::keys::{
-    AuditViewingKey,
-    ComplianceViewingKey,
-    OwnerPubkey,
-    SpendingKey,
-    ViewingKey,
+use crate::{
+    domain::keys::{
+        AuditViewingKey,
+        ComplianceViewingKey,
+        OwnerPubkey,
+        SpendingKey,
+        ViewingKey,
+    },
+    profile::Profile,
 };
+
+/// The profile every scenario runs under: the deployed contracts, the verifiers and the
+/// committed traces are this one's.
+pub const PROFILE: Profile = Profile::ULTRAHONK_POSEIDON_V1;
 
 /// Every scenario runs in this epoch, the first of an attestation period, so the
 /// cohort covers `MAX_ATTESTATION_EPOCHS` epochs and every run builds the same chain.
@@ -56,15 +63,17 @@ impl ShieldedPersona {
     }
 
     pub fn viewing_key(&self) -> ViewingKey {
-        ViewingKey::from_bytes(&self.viewing).expect("valid k256 scalar")
+        ViewingKey::from_bytes(PROFILE.note_cipher, &self.viewing)
+            .expect("valid k256 scalar")
     }
 
     pub fn compliance_viewing_key(&self) -> ComplianceViewingKey {
-        ComplianceViewingKey::from_bytes(&self.compliance).expect("valid k256 scalar")
+        ComplianceViewingKey::from_bytes(PROFILE.note_cipher, &self.compliance)
+            .expect("valid k256 scalar")
     }
 
     pub fn owner(&self) -> OwnerPubkey {
-        self.spending_key().derive_owner_pubkey()
+        self.spending_key().derive_owner_pubkey(PROFILE.hash)
     }
 }
 
@@ -72,7 +81,8 @@ pub(crate) static AUDIT_KEY: [u8; 32] = [0x31; 32];
 
 /// The audit committee's key.
 pub fn audit_key() -> AuditViewingKey {
-    AuditViewingKey::from_bytes(&AUDIT_KEY).expect("valid k256 scalar")
+    AuditViewingKey::from_bytes(PROFILE.audit_cipher, &AUDIT_KEY)
+        .expect("valid k256 scalar")
 }
 
 /// A stage of the story, for the trace header.

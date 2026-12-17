@@ -106,6 +106,6 @@ fn subject_leaf(
         issued_at: record.issued_at,
         expires_at: record.expires_at,
     }
-    .hash()
+    .hash(SCHEME)
     .expect("canonical owner pubkey")
 }

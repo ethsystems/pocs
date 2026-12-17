@@ -10,9 +10,11 @@ pub mod circuit;
 pub mod crypto;
 pub mod domain;
 pub mod error;
+pub mod hash;
 pub mod policy;
 pub mod ports;
 pub(crate) mod poseidon;
+pub mod profile;
 pub mod run;
 pub mod scenario;
 pub mod trace;
@@ -25,6 +27,8 @@ use std::sync::LazyLock;
 
 use ark_bn254::Fr;
 use num_bigint::BigUint;
+
+use crate::types::Bytes32;
 
 pub const MAX_COMMITMENT_TREE_DEPTH: u64 = 32;
 pub const MAX_ATTESTATION_TREE_DEPTH: u64 = 20;
@@ -48,13 +52,16 @@ fn two_to_160() -> Fr {
 
 /// The five domain tags exceed `u128`, since each is `2^160 + k`. Computing rather than
 /// transcribing makes "every tag sits above the address range" self-evident; the test
-/// below pins the exact values the SPEC fixes.
+/// below pins the exact values the SPEC fixes. The first three are Poseidon preimage
+/// tags (`HashScheme::PoseidonBn254V1`); the two sentinels are `facts` words, so they are
+/// `Bytes32` like every other word.
 pub static CN_TAG: LazyLock<Fr> = LazyLock::new(|| two_to_160() + Fr::from(1u64));
 pub static VN_TAG: LazyLock<Fr> = LazyLock::new(|| two_to_160() + Fr::from(2u64));
 pub static STATE_DOMAIN: LazyLock<Fr> = LazyLock::new(|| two_to_160() + Fr::from(3u64));
-pub static NO_COUNTERPARTY: LazyLock<Fr> =
-    LazyLock::new(|| two_to_160() + Fr::from(4u64));
-pub static NO_EXIT: LazyLock<Fr> = LazyLock::new(|| two_to_160() + Fr::from(5u64));
+pub static NO_COUNTERPARTY: LazyLock<Bytes32> =
+    LazyLock::new(|| Bytes32::from(two_to_160() + Fr::from(4u64)));
+pub static NO_EXIT: LazyLock<Bytes32> =
+    LazyLock::new(|| Bytes32::from(two_to_160() + Fr::from(5u64)));
 
 // These constants are hardcoded in Noir globals and Solidity constants. Any
 // change requires regenerating verifiers and updating both. The arrays force
@@ -109,7 +116,7 @@ mod tests {
     #[test]
     fn no_counterparty_matches_spec() {
         assert_fr_eq_decimal(
-            *NO_COUNTERPARTY,
+            Fr::try_from(*NO_COUNTERPARTY).expect("canonical"),
             b"1461501637330902918203684832716283019655932542980",
         );
     }
@@ -117,7 +124,7 @@ mod tests {
     #[test]
     fn no_exit_matches_spec() {
         assert_fr_eq_decimal(
-            *NO_EXIT,
+            Fr::try_from(*NO_EXIT).expect("canonical"),
             b"1461501637330902918203684832716283019655932542981",
         );
     }

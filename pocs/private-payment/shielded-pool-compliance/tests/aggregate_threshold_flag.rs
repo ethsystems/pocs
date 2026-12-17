@@ -113,7 +113,7 @@ async fn crossing_the_aggregate_threshold_sets_the_flag_in_the_committed_note() 
     let committed =
         observed_compliance_commitments(&stage.harness, &stage.deployment).await;
     let anchors: BTreeSet<_> = committed.iter().copied().collect();
-    let auditor = Auditor::new(stage.audit_key);
+    let auditor = Auditor::new(stage.audit_key, PROFILE);
     let chain = auditor
         .reconstruct_chain(
             stage.ctx.state_tag,

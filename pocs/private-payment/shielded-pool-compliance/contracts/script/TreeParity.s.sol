@@ -4,10 +4,11 @@ pragma solidity ^0.8.20;
 import {Script} from "forge-std/src/Script.sol";
 import {console} from "forge-std/src/console.sol";
 import {PoseidonT3} from "poseidon-solidity/PoseidonT3.sol";
-import {LeanIMT, LeanIMTData} from "@zk-kit/packages/lean-imt/contracts/LeanIMT.sol";
+import {LeanIMT, LeanIMTData} from "../src/LeanIMT.sol";
+import {HashScheme} from "../src/HashScheme.sol";
 import {AttesterRevocationTreeHarness} from "../test/AttesterRevocationTree.t.sol";
 
-/// @notice Storage host for the zk-kit LeanIMT, using the same public library
+/// @notice Storage host for the LeanIMT, using the same public library
 ///         `ShieldedPool` uses so the parity run exercises the deployed code path.
 contract LeanIMTHost {
     using LeanIMT for LeanIMTData;
@@ -15,7 +16,7 @@ contract LeanIMTHost {
     LeanIMTData internal _tree;
 
     function insert(uint256 leaf) external returns (uint256) {
-        return _tree.insert(leaf);
+        return _tree.insert(HashScheme.PoseidonBn254V1, leaf);
     }
 
     function root() external view returns (uint256) {

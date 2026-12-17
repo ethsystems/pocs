@@ -45,9 +45,12 @@ mod tests {
     use super::*;
     use crate::domain::keys::AuditViewingKey;
 
+    const PROFILE: crate::profile::Profile =
+        crate::profile::Profile::ULTRAHONK_POSEIDON_V1;
+
     #[test]
     fn encrypt_round_trips_through_the_matching_secret_key() {
-        let sk = AuditViewingKey::random(&mut rand::rng());
+        let sk = AuditViewingKey::random(PROFILE.audit_cipher, &mut rand::rng());
         let adapter = EciesAuditEncryptor::new(sk.public_key(), 7);
         let ciphertext = adapter
             .encrypt(b"compliance note", b"aad", &mut rand::rng())
@@ -60,8 +63,8 @@ mod tests {
 
     #[test]
     fn decrypt_with_the_wrong_key_fails() {
-        let sk = AuditViewingKey::random(&mut rand::rng());
-        let wrong = AuditViewingKey::random(&mut rand::rng());
+        let sk = AuditViewingKey::random(PROFILE.audit_cipher, &mut rand::rng());
+        let wrong = AuditViewingKey::random(PROFILE.audit_cipher, &mut rand::rng());
         let adapter = EciesAuditEncryptor::new(sk.public_key(), 1);
         let ciphertext = adapter
             .encrypt(b"secret", b"aad", &mut rand::rng())
@@ -71,7 +74,7 @@ mod tests {
 
     #[test]
     fn committee_version_reports_the_configured_value() {
-        let sk = AuditViewingKey::random(&mut rand::rng());
+        let sk = AuditViewingKey::random(PROFILE.audit_cipher, &mut rand::rng());
         let adapter = EciesAuditEncryptor::new(sk.public_key(), 42);
         assert_eq!(adapter.committee_version(), 42);
     }

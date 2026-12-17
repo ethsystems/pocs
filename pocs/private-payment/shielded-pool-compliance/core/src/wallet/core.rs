@@ -4,7 +4,6 @@
 //! capability (`ChainReader`, `Clock`, `AuditEncryptor`, `AttestationSource`) is a
 //! call-time parameter per CONTRIBUTING's "pass dependencies as parameters" rule.
 
-use ark_bn254::Fr;
 use rand::CryptoRng;
 
 use crate::{
@@ -28,7 +27,6 @@ use crate::{
         public_inputs::{
             deposit,
             gated_withdraw,
-            require_canonical,
             transfer,
             ungated_withdraw,
         },
@@ -65,6 +63,7 @@ use crate::{
         prover::ProofRequest,
         registry::AttestationSource,
     },
+    profile::Profile,
     types::{
         Bytes32,
         Epoch,
@@ -100,6 +99,7 @@ pub struct Wallet<C: MerkleStore, A: MerkleStore> {
     current_note: Option<ComplianceNote<ReferencePolicy>>,
     current_note_leaf: Option<crate::ports::merkle::LeafIndex>,
     keys: WalletKeys,
+    profile: Profile,
 }
 
 struct ChainContext {
@@ -123,24 +123,33 @@ async fn read_chain_context(
     Ok(ChainContext { registry, policy })
 }
 
-fn state_tag_bytes(policy_source_hash: Bytes32) -> Result<Bytes32, Error> {
-    let hash_fr = Fr::try_from(policy_source_hash)?;
-    Ok(Bytes32::from(state_tag::<ReferencePolicy>(hash_fr)))
-}
-
 impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
-    pub fn new(commitments: C, attestations: A, keys: WalletKeys) -> Self {
+    /// `commitments` and `attestations` must hash with `profile.hash`.
+    pub fn new(
+        commitments: C,
+        attestations: A,
+        keys: WalletKeys,
+        profile: Profile,
+    ) -> Self {
         Self {
             commitments,
             attestations,
             current_note: None,
             current_note_leaf: None,
             keys,
+            profile,
         }
     }
 
     pub fn owner_pubkey(&self) -> OwnerPubkey {
-        self.keys.owner_pubkey()
+        self.keys.owner_pubkey(self.profile.hash)
+    }
+
+    fn state_tag(&self, policy_source_hash: Bytes32) -> Result<Bytes32, Error> {
+        Ok(state_tag::<ReferencePolicy>(
+            self.profile.hash,
+            policy_source_hash,
+        )?)
     }
 
     /// The half of `viewing_key` this subject hands to a prospective sender out of
@@ -240,9 +249,9 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
                 epoch_in: epoch,
                 prev: ReferencePolicy::zero(),
                 flags_in: 0,
-                cp_in: [Bytes32::from(*crate::NO_COUNTERPARTY); 2],
+                cp_in: [*crate::NO_COUNTERPARTY; 2],
                 amt_in: [0, 0],
-                exit_in: Bytes32::from(*crate::NO_EXIT),
+                exit_in: *crate::NO_EXIT,
                 salt_in: Bytes32::from([0u8; 32]),
                 salt_out,
                 cn_proof: MerklePath::new(vec![]),
@@ -332,7 +341,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             kind: to_committee_kind,
             ciphertext: to_committee,
         });
-        Ok(Payload::new(elements))
+        Ok(Payload::new(self.profile.payload, elements))
     }
 
     /// The viewing pubkey a `0x01` value-note element for `owner` is encrypted to.
@@ -345,7 +354,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
         owner: OwnerPubkey,
         supplied: &ViewingPubkey,
     ) -> ViewingPubkey {
-        if owner == self.keys.owner_pubkey() {
+        if owner == self.owner_pubkey() {
             self.keys.viewing_key.public_key()
         } else {
             supplied.clone()
@@ -375,11 +384,18 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
         req: DepositRequest,
         rng: &mut impl CryptoRng,
     ) -> Result<BuiltDeposit, Error> {
-        let subject = self.keys.owner_pubkey();
+        let subject = self.owner_pubkey();
         let local_epoch = clock.current_epoch(crate::EPOCH_SECONDS);
         let new_seq = self.next_seq(local_epoch);
 
-        let tx = tx_facts::deposit(local_epoch, new_seq, req.token, subject, req.amount)?;
+        let tx = tx_facts::deposit(
+            self.profile.hash,
+            local_epoch,
+            new_seq,
+            req.token,
+            subject,
+            req.amount,
+        )?;
         let prev_state = self.prev_state(local_epoch);
         let next_state =
             ReferencePolicy::advance(prev_state, &tx).map_err(Error::PolicyBlocked)?;
@@ -387,22 +403,24 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             .map_err(Error::PolicyBlocked)?;
 
         let ctx = read_chain_context(chain, local_epoch).await?;
-        let tag = state_tag_bytes(ctx.policy.policy_source_hash)?;
+        let tag = self.state_tag(ctx.policy.policy_source_hash)?;
 
         let output_note = Note::new(req.token, req.amount, subject, rng);
-        let commitment = output_note.commitment()?;
-        let velocity_nullifier =
-            VelocityNullifier::derive(&self.keys.spending_key, local_epoch, new_seq).0;
+        let commitment = output_note.commitment(self.profile.hash)?;
+        let velocity_nullifier = VelocityNullifier::derive(
+            self.profile.hash,
+            &self.keys.spending_key,
+            local_epoch,
+            new_seq,
+        )
+        .0;
 
         // `circuits/deposit/src/main.nr` calls `compliance::run(.., amount, 0)`,
         // so the committed `facts_out` binds the amount in slot 0.
         let facts = Facts {
-            counterparty: [
-                Bytes32::from(tx.counterparty[0]),
-                Bytes32::from(tx.counterparty[1]),
-            ],
+            counterparty: tx.counterparty,
             amount_out: [req.amount, 0],
-            exit: Bytes32::from(tx.exit),
+            exit: tx.exit,
         };
         let new_salt = random_salt(rng);
         let new_note = ComplianceNote::<ReferencePolicy> {
@@ -414,7 +432,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             state: next_state,
             facts,
         };
-        let compliance_commitment_out = new_note.commitment(tag)?;
+        let compliance_commitment_out = new_note.commitment(self.profile.hash, tag)?;
         let compliance = self.compliance_witness(local_epoch, new_salt)?;
 
         // The payload MUST be built before `public` below: `payload_commitment` is a
@@ -428,7 +446,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
 
         let public = deposit::Fields {
             commitment,
-            token: Bytes32::from(tx.token),
+            token: tx.token,
             amount: req.amount,
             attestation_root: ctx.registry.attestation_root,
             velocity_nullifier,
@@ -439,9 +457,11 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             commitment_root: self.commitment_root(),
             attester_revocation_root: ctx.registry.attester_revocation_root,
             min_accepted_generation: ctx.registry.min_accepted_generation,
-            payload_commitment: payload.commitment(),
+            payload_commitment: payload.commitment(self.profile.hash),
         };
-        require_canonical(&public.ordered())?;
+        self.profile
+            .public_inputs
+            .require_canonical(&public.ordered())?;
 
         let attestation = self
             .attestation_witness(attestation_source, subject)
@@ -477,7 +497,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
         req: TransferRequest,
         rng: &mut impl CryptoRng,
     ) -> Result<BuiltTransfer, Error> {
-        let subject = self.keys.owner_pubkey();
+        let subject = self.owner_pubkey();
         let local_epoch = clock.current_epoch(crate::EPOCH_SECONDS);
         let new_seq = self.next_seq(local_epoch);
 
@@ -490,6 +510,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
         let owner_out = [req.outputs[0].owner, req.outputs[1].owner];
         let amount_out = [req.outputs[0].amount, req.outputs[1].amount];
         let tx = tx_facts::transfer(
+            self.profile.hash,
             local_epoch,
             new_seq,
             req.token,
@@ -505,7 +526,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             .map_err(Error::PolicyBlocked)?;
 
         let ctx = read_chain_context(chain, local_epoch).await?;
-        let tag = state_tag_bytes(ctx.policy.policy_source_hash)?;
+        let tag = self.state_tag(ctx.policy.policy_source_hash)?;
 
         let output_notes = [
             Note::new(req.token, req.outputs[0].amount, req.outputs[0].owner, rng),
@@ -515,18 +536,22 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             self.viewing_pubkey_for(req.outputs[0].owner, &req.outputs[0].viewing_pubkey),
             self.viewing_pubkey_for(req.outputs[1].owner, &req.outputs[1].viewing_pubkey),
         ];
-        let commitment_out =
-            [output_notes[0].commitment()?, output_notes[1].commitment()?];
-        let velocity_nullifier =
-            VelocityNullifier::derive(&self.keys.spending_key, local_epoch, new_seq).0;
+        let commitment_out = [
+            output_notes[0].commitment(self.profile.hash)?,
+            output_notes[1].commitment(self.profile.hash)?,
+        ];
+        let velocity_nullifier = VelocityNullifier::derive(
+            self.profile.hash,
+            &self.keys.spending_key,
+            local_epoch,
+            new_seq,
+        )
+        .0;
 
         let facts = Facts {
-            counterparty: [
-                Bytes32::from(tx.counterparty[0]),
-                Bytes32::from(tx.counterparty[1]),
-            ],
+            counterparty: tx.counterparty,
             amount_out,
-            exit: Bytes32::from(tx.exit),
+            exit: tx.exit,
         };
         let new_salt = random_salt(rng);
         let new_note = ComplianceNote::<ReferencePolicy> {
@@ -538,11 +563,15 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             state: next_state,
             facts,
         };
-        let compliance_commitment_out = new_note.commitment(tag)?;
+        let compliance_commitment_out = new_note.commitment(self.profile.hash, tag)?;
         let compliance = self.compliance_witness(local_epoch, new_salt)?;
 
-        let nullifier_0 = req.inputs[0].note.nullifier(&self.keys.spending_key)?;
-        let nullifier_1 = req.inputs[1].note.nullifier(&self.keys.spending_key)?;
+        let nullifier_0 = req.inputs[0]
+            .note
+            .nullifier(self.profile.hash, &self.keys.spending_key)?;
+        let nullifier_1 = req.inputs[1]
+            .note
+            .nullifier(self.profile.hash, &self.keys.spending_key)?;
 
         // The payload MUST be built before `public` below: `payload_commitment` is a
         // public input the contract checks against `keccak256(encryptedNotes) mod r`,
@@ -573,9 +602,11 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             attestation_root: ctx.registry.attestation_root,
             attester_revocation_root: ctx.registry.attester_revocation_root,
             min_accepted_generation: ctx.registry.min_accepted_generation,
-            payload_commitment: payload.commitment(),
+            payload_commitment: payload.commitment(self.profile.hash),
         };
-        require_canonical(&public.ordered())?;
+        self.profile
+            .public_inputs
+            .require_canonical(&public.ordered())?;
 
         let inputs = [
             self.input_note_witness(req.inputs[0])?,
@@ -640,11 +671,12 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
         req: WithdrawRequest,
         rng: &mut impl CryptoRng,
     ) -> Result<BuiltWithdraw, Error> {
-        let subject = self.keys.owner_pubkey();
+        let subject = self.owner_pubkey();
         let local_epoch = clock.current_epoch(crate::EPOCH_SECONDS);
         let new_seq = self.next_seq(local_epoch);
 
         let tx = tx_facts::gated_withdraw(
+            self.profile.hash,
             local_epoch,
             new_seq,
             req.token,
@@ -659,21 +691,26 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             .map_err(Error::PolicyBlocked)?;
 
         let ctx = read_chain_context(chain, local_epoch).await?;
-        let tag = state_tag_bytes(ctx.policy.policy_source_hash)?;
+        let tag = self.state_tag(ctx.policy.policy_source_hash)?;
 
-        let nullifier = req.input.note.nullifier(&self.keys.spending_key)?;
-        let velocity_nullifier =
-            VelocityNullifier::derive(&self.keys.spending_key, local_epoch, new_seq).0;
+        let nullifier = req
+            .input
+            .note
+            .nullifier(self.profile.hash, &self.keys.spending_key)?;
+        let velocity_nullifier = VelocityNullifier::derive(
+            self.profile.hash,
+            &self.keys.spending_key,
+            local_epoch,
+            new_seq,
+        )
+        .0;
 
         // `circuits/withdraw/src/main.nr` calls `compliance::run(.., amount, 0)`,
         // so the committed `facts_out` binds the amount in slot 0.
         let facts = Facts {
-            counterparty: [
-                Bytes32::from(tx.counterparty[0]),
-                Bytes32::from(tx.counterparty[1]),
-            ],
+            counterparty: tx.counterparty,
             amount_out: [req.amount, 0],
-            exit: Bytes32::from(tx.exit),
+            exit: tx.exit,
         };
         let new_salt = random_salt(rng);
         let new_note = ComplianceNote::<ReferencePolicy> {
@@ -685,7 +722,7 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             state: next_state,
             facts,
         };
-        let compliance_commitment_out = new_note.commitment(tag)?;
+        let compliance_commitment_out = new_note.commitment(self.profile.hash, tag)?;
         let compliance = self.compliance_witness(local_epoch, new_salt)?;
 
         // The payload MUST be built before `public` below: `payload_commitment` is a
@@ -697,9 +734,9 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
 
         let public = gated_withdraw::Fields {
             nullifier,
-            token: Bytes32::from(tx.token),
+            token: tx.token,
             amount: req.amount,
-            recipient: Bytes32::from(Fr::from(req.recipient)),
+            recipient: Bytes32::from(req.recipient),
             commitment_root: self.commitment_root(),
             velocity_nullifier,
             compliance_commitment_out,
@@ -709,9 +746,11 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             attestation_root: ctx.registry.attestation_root,
             attester_revocation_root: ctx.registry.attester_revocation_root,
             min_accepted_generation: ctx.registry.min_accepted_generation,
-            payload_commitment: payload.commitment(),
+            payload_commitment: payload.commitment(self.profile.hash),
         };
-        require_canonical(&public.ordered())?;
+        self.profile
+            .public_inputs
+            .require_canonical(&public.ordered())?;
 
         let note_proof = if req.input.note.is_zero() {
             MerklePath::new(vec![])
@@ -754,15 +793,20 @@ impl<C: MerkleStore, A: MerkleStore> Wallet<C, A> {
             return Err(Error::UnknownCommitmentRoot(root));
         }
 
-        let nullifier = req.input.note.nullifier(&self.keys.spending_key)?;
+        let nullifier = req
+            .input
+            .note
+            .nullifier(self.profile.hash, &self.keys.spending_key)?;
         let public = ungated_withdraw::Fields {
             nullifier,
-            token: Bytes32::from(Fr::from(req.token)),
-            amount: Bytes32::from(Fr::from(req.amount)),
-            recipient: Bytes32::from(Fr::from(req.recipient)),
+            token: Bytes32::from(req.token),
+            amount: Bytes32::from(req.amount),
+            recipient: Bytes32::from(req.recipient),
             commitment_root: root,
         };
-        require_canonical(&public.ordered())?;
+        self.profile
+            .public_inputs
+            .require_canonical(&public.ordered())?;
 
         let note_proof = if req.input.note.is_zero() {
             MerklePath::new(vec![])
@@ -838,6 +882,10 @@ mod tests {
         },
         wallet::types::TransferOutput,
     };
+
+    const PROFILE: crate::profile::Profile =
+        crate::profile::Profile::ULTRAHONK_POSEIDON_V1;
+    const SCHEME: crate::hash::HashScheme = PROFILE.hash;
 
     // Depth 20 rather than the production `MAX_COMMITMENT_TREE_DEPTH` of 32: rotortree's
     // depth-32 path overflows a debug test thread's 2 MiB stack, though it is fine in
@@ -964,7 +1012,7 @@ mod tests {
             issued_at,
             expires_at,
         }
-        .hash()
+        .hash(SCHEME)
         .expect("canonical owner pubkey");
         let leaf_index = attestations.insert(leaf).expect("insert attestation leaf");
         AttestationRecord {
@@ -999,14 +1047,14 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
-        let commitments = CommitmentTestTree::new();
-        let attestations = AttestationTestTree::new();
+        let commitments = CommitmentTestTree::new(SCHEME);
+        let attestations = AttestationTestTree::new(SCHEME);
         let alice_sk = SpendingKey::random(&mut rand::rng());
-        let alice = alice_sk.derive_owner_pubkey();
-        let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey();
+        let alice = alice_sk.derive_owner_pubkey(SCHEME);
+        let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
         let attester = Address::from([0xaa; 20]);
 
-        let mut revocations = RevocationTree::new();
+        let mut revocations = RevocationTree::new(SCHEME);
         revocations.add_attester(attester).expect("tree has room");
         let attester_revocation_root = revocations.root();
 
@@ -1033,7 +1081,8 @@ mod tests {
             reads: AtomicUsize::new(0),
         };
         let clock = FixedClock(100 * crate::EPOCH_SECONDS);
-        let audit_secret = AuditViewingKey::random(&mut rand::rng());
+        let audit_secret =
+            AuditViewingKey::random(PROFILE.audit_cipher, &mut rand::rng());
         let audit = FakeAuditEncryptor {
             pubkey: audit_secret.public_key(),
             version: 1,
@@ -1044,9 +1093,13 @@ mod tests {
             attestations,
             WalletKeys {
                 spending_key: alice_sk,
-                compliance_viewing_key: ComplianceViewingKey::random(&mut rand::rng()),
-                viewing_key: ViewingKey::random(&mut rand::rng()),
+                compliance_viewing_key: ComplianceViewingKey::random(
+                    PROFILE.note_cipher,
+                    &mut rand::rng(),
+                ),
+                viewing_key: ViewingKey::random(PROFILE.note_cipher, &mut rand::rng()),
             },
+            PROFILE,
         );
 
         Fixture {
@@ -1069,7 +1122,7 @@ mod tests {
         let note = Note::new(fx.token, 10_000, alice, &mut rand::rng());
         let leaf_index = fx
             .wallet
-            .observe_commitment(note.commitment().unwrap())
+            .observe_commitment(note.commitment(SCHEME).unwrap())
             .unwrap();
         let mut current = OwnedNote { note, leaf_index };
 
@@ -1089,12 +1142,20 @@ mod tests {
                     TransferOutput {
                         owner: fx.bob,
                         amount,
-                        viewing_pubkey: ViewingKey::random(&mut rand::rng()).public_key(),
+                        viewing_pubkey: ViewingKey::random(
+                            PROFILE.note_cipher,
+                            &mut rand::rng(),
+                        )
+                        .public_key(),
                     },
                     TransferOutput {
                         owner: alice,
                         amount: remainder,
-                        viewing_pubkey: ViewingKey::random(&mut rand::rng()).public_key(),
+                        viewing_pubkey: ViewingKey::random(
+                            PROFILE.note_cipher,
+                            &mut rand::rng(),
+                        )
+                        .public_key(),
                     },
                 ],
             };
@@ -1150,9 +1211,9 @@ mod tests {
             flags: Flags::NONE,
             state: [u64::MAX],
             facts: Facts {
-                counterparty: [Bytes32::from(*crate::NO_COUNTERPARTY); 2],
+                counterparty: [*crate::NO_COUNTERPARTY; 2],
                 amount_out: [0, 0],
-                exit: Bytes32::from(*crate::NO_EXIT),
+                exit: *crate::NO_EXIT,
             },
         });
         fx.wallet.current_note_leaf = Some(overflow_leaf);
@@ -1160,7 +1221,7 @@ mod tests {
         let note = Note::new(fx.token, 100, alice, &mut rand::rng());
         let leaf_index = fx
             .wallet
-            .observe_commitment(note.commitment().unwrap())
+            .observe_commitment(note.commitment(SCHEME).unwrap())
             .unwrap();
         let req = TransferRequest {
             token: fx.token,
@@ -1175,12 +1236,20 @@ mod tests {
                 TransferOutput {
                     owner: fx.bob,
                     amount: 1,
-                    viewing_pubkey: ViewingKey::random(&mut rand::rng()).public_key(),
+                    viewing_pubkey: ViewingKey::random(
+                        PROFILE.note_cipher,
+                        &mut rand::rng(),
+                    )
+                    .public_key(),
                 },
                 TransferOutput {
                     owner: alice,
                     amount: 99,
-                    viewing_pubkey: ViewingKey::random(&mut rand::rng()).public_key(),
+                    viewing_pubkey: ViewingKey::random(
+                        PROFILE.note_cipher,
+                        &mut rand::rng(),
+                    )
+                    .public_key(),
                 },
             ],
         };

@@ -15,20 +15,33 @@ use crate::{
 };
 
 fn u64_to_bytes32(v: u64) -> Bytes32 {
-    let mut bytes = [0u8; 32];
-    bytes[24..].copy_from_slice(&v.to_be_bytes());
-    Bytes32::from(bytes)
+    Bytes32::from(v)
 }
 
-/// The Solidity twin of this function is `PublicInputs.requireCanonical`: `2^256 / p`
-/// is about 5.29, so a prover submitting `x + p` for any field-typed input presents
-/// the same field element to the verifier and an unseen key to whatever mapping reads
-/// the raw bytes (e.g. `nullifiers`), forking state at a value that should be unique.
-pub fn require_canonical(inputs: &[Bytes32]) -> Result<(), CryptoError> {
-    for &input in inputs {
-        Fr::try_from(input)?;
+/// How the verifier reads each 32-byte public input. Mirrors
+/// `PublicInputs.PublicInputEncoding` in the contracts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PublicInputEncoding {
+    /// Each input is one BN254 field element, big-endian, as UltraHonk reads it.
+    Bn254FieldV1,
+}
+
+impl PublicInputEncoding {
+    /// The Solidity twin is `PublicInputs.requireCanonical`. Under `Bn254FieldV1`,
+    /// `2^256 / p` is about 5.29, so a prover submitting `x + p` for any field-typed
+    /// input presents the same field element to the verifier and an unseen key to
+    /// whatever mapping reads the raw bytes (e.g. `nullifiers`), forking state at a
+    /// value that should be unique.
+    pub fn require_canonical(self, inputs: &[Bytes32]) -> Result<(), CryptoError> {
+        match self {
+            Self::Bn254FieldV1 => {
+                for &input in inputs {
+                    Fr::try_from(input)?;
+                }
+                Ok(())
+            }
+        }
     }
-    Ok(())
 }
 
 /// Indexes into the deposit circuit's 13 public inputs. Mirrors
@@ -302,12 +315,20 @@ mod tests {
             .try_into()
             .expect("32 bytes");
         let inputs = [Bytes32::from([0u8; 32]), Bytes32::from(modulus_bytes)];
-        assert!(require_canonical(&inputs).is_err());
+        assert!(
+            PublicInputEncoding::Bn254FieldV1
+                .require_canonical(&inputs)
+                .is_err()
+        );
     }
 
     #[test]
     fn require_canonical_accepts_values_below_the_modulus() {
         let inputs = [Bytes32::from([0u8; 32]), Bytes32::from([1u8; 32])];
-        assert!(require_canonical(&inputs).is_ok());
+        assert!(
+            PublicInputEncoding::Bn254FieldV1
+                .require_canonical(&inputs)
+                .is_ok()
+        );
     }
 }

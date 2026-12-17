@@ -47,10 +47,10 @@ async fn a_tampered_committee_element_is_rejected_not_silently_skipped() {
     *tampered_bytes
         .last_mut()
         .expect("a deposit payload is nonempty") ^= 0xff;
-    let tampered_payload = Payload::decode(&tampered_bytes)
+    let tampered_payload = Payload::decode(PROFILE.payload, &tampered_bytes)
         .expect("flipping one ciphertext byte does not change the framing shape");
 
-    let auditor = Auditor::new(stage.audit_key);
+    let auditor = Auditor::new(stage.audit_key, PROFILE);
     let err = auditor
         .reconstruct_chain(
             stage.ctx.state_tag,

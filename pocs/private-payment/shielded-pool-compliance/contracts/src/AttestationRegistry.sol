@@ -3,7 +3,8 @@ pragma solidity ^0.8.20;
 
 import {IAttestationRegistry} from "./interfaces/IAttestationRegistry.sol";
 import {AttesterRevocationTree, AttesterRevocationTreeData} from "./AttesterRevocationTree.sol";
-import {LeanIMT, LeanIMTData} from "@zk-kit/packages/lean-imt/contracts/LeanIMT.sol";
+import {LeanIMT, LeanIMTData} from "./LeanIMT.sol";
+import {HashScheme} from "./HashScheme.sol";
 import {PoseidonT6} from "poseidon-solidity/PoseidonT6.sol";
 import {AccessControl} from "@openzeppelin-contracts/access/AccessControl.sol";
 import {SafeCast} from "@openzeppelin-contracts/utils/math/SafeCast.sol";
@@ -26,6 +27,10 @@ contract AttestationRegistry is IAttestationRegistry, AccessControl {
     ///      slot per batch advance, not per leaf, so this is sized against
     ///      batch-issuance frequency rather than per-leaf traffic.
     uint256 public constant MAX_HISTORICAL_ROOTS = 300;
+
+    /// @dev Must match the Rust `Profile` the clients run: the attestation tree
+    ///      hashes with it.
+    HashScheme internal constant HASH_SCHEME = HashScheme.PoseidonBn254V1;
 
     uint256 public immutable EPOCH_SECONDS;
     uint256 public immutable MAX_ATTESTATION_EPOCHS;
@@ -147,7 +152,7 @@ contract AttestationRegistry is IAttestationRegistry, AccessControl {
 
     function _issueOne(bytes32 subjectPubkeyHash, uint64 generation, uint64 issuedAt, uint64 expiresAt) internal {
         bytes32 leaf = _attestationLeaf(subjectPubkeyHash, generation, issuedAt, expiresAt);
-        _attestationTree.insert(uint256(leaf));
+        _attestationTree.insert(HASH_SCHEME, uint256(leaf));
         emit AttestationAdded(leaf, subjectPubkeyHash, msg.sender, generation, issuedAt, expiresAt);
     }
 

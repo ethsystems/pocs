@@ -6,6 +6,7 @@ pub use shielded_pool_compliance_core::adapters::{
     revocation_tree,
 };
 
+#[cfg(feature = "bb-prover")]
 pub mod bb_prover;
 pub mod commitment_tree;
 pub mod ethereum_rpc;

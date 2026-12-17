@@ -9,6 +9,7 @@ use ark_bn254::Fr;
 
 use crate::{
     error::CryptoError,
+    hash::HashScheme,
     poseidon::{
         poseidon2,
         poseidon5,
@@ -41,16 +42,20 @@ pub struct AttestationLeaf {
 }
 
 impl AttestationLeaf {
-    pub fn hash(&self) -> Result<Bytes32, CryptoError> {
-        let owner = self.owner_pubkey.field()?;
-        let hash = poseidon5(
-            owner,
-            Fr::from(self.attester),
-            Fr::from(self.generation.0),
-            Fr::from(self.issued_at),
-            Fr::from(self.expires_at),
-        );
-        Ok(Bytes32::from(hash))
+    pub fn hash(&self, scheme: HashScheme) -> Result<Bytes32, CryptoError> {
+        match scheme {
+            HashScheme::PoseidonBn254V1 => {
+                let owner = self.owner_pubkey.field()?;
+                let hash = poseidon5(
+                    owner,
+                    Fr::from(self.attester),
+                    Fr::from(self.generation.0),
+                    Fr::from(self.issued_at),
+                    Fr::from(self.expires_at),
+                );
+                Ok(Bytes32::from(hash))
+            }
+        }
     }
 }
 
@@ -68,9 +73,13 @@ impl AttesterRevocationLeaf {
     /// Infallible: `Address` always converts to a canonical `Fr` (20 bytes stays far
     /// below the BN254 modulus), unlike the fallible `OwnerPubkey`/`Bytes32` hashes
     /// elsewhere in this module.
-    pub fn hash(&self) -> Bytes32 {
-        let hash = poseidon2(Fr::from(self.attester), Fr::from(self.revoked_at_epoch));
-        Bytes32::from(hash)
+    pub fn hash(&self, scheme: HashScheme) -> Bytes32 {
+        match scheme {
+            HashScheme::PoseidonBn254V1 => Bytes32::from(poseidon2(
+                Fr::from(self.attester),
+                Fr::from(self.revoked_at_epoch),
+            )),
+        }
     }
 }
 
@@ -145,8 +154,10 @@ mod tests {
     use super::*;
     use crate::domain::keys::SpendingKey;
 
+    const SCHEME: HashScheme = HashScheme::PoseidonBn254V1;
+
     fn owner() -> OwnerPubkey {
-        SpendingKey::random(&mut rand::rng()).derive_owner_pubkey()
+        SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME)
     }
 
     #[test]
@@ -158,7 +169,7 @@ mod tests {
             issued_at: 1_700_000_000,
             expires_at: 200 * crate::EPOCH_SECONDS,
         };
-        assert_eq!(leaf.hash().unwrap(), leaf.hash().unwrap());
+        assert_eq!(leaf.hash(SCHEME).unwrap(), leaf.hash(SCHEME).unwrap());
     }
 
     #[test]
@@ -172,7 +183,7 @@ mod tests {
         };
         let mut bumped = base;
         bumped.generation = Generation(2);
-        assert_ne!(base.hash().unwrap(), bumped.hash().unwrap());
+        assert_ne!(base.hash(SCHEME).unwrap(), bumped.hash(SCHEME).unwrap());
     }
 
     #[test]
@@ -200,7 +211,7 @@ mod tests {
             attester,
             revoked_at_epoch: 5,
         };
-        assert_ne!(active.hash(), revoked.hash());
+        assert_ne!(active.hash(SCHEME), revoked.hash(SCHEME));
     }
 
     /// Pinned against `AttestationRegistry._calendarExpiry`. Epoch 100 with a

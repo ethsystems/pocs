@@ -42,7 +42,6 @@ use alloy::{
     sol,
     sol_types::SolEvent,
 };
-use ark_bn254::Fr;
 use chainfold::{
     ApplyError,
     Batch,
@@ -60,11 +59,13 @@ use crate::{
     domain::{
         attestation::Generation,
         keys::OwnerPubkey,
+        public_inputs::PublicInputEncoding,
     },
     error::{
         ChainError,
         MerkleError,
     },
+    hash::HashScheme,
     ports::{
         chain::{
             ChainReader,
@@ -79,6 +80,7 @@ use crate::{
             AttestationSource,
         },
     },
+    profile::Profile,
     types::{
         Address,
         Bytes32,
@@ -207,10 +209,18 @@ enum RegistryEvent {
 /// anywhere in the registry. So the ordinal of an `AttestationAdded` in (block, log
 /// index) order is its leaf position, and `attestations`'s index IS that leaf index.
 /// Reordering, filtering, or batching that loop away breaks this.
-#[derive(Default)]
 struct RegistryFold {
     tree: RevocationTree,
     attestations: Vec<IAttestationRegistry::AttestationAdded>,
+}
+
+impl RegistryFold {
+    fn new(scheme: HashScheme) -> Self {
+        Self {
+            tree: RevocationTree::new(scheme),
+            attestations: Vec::new(),
+        }
+    }
 }
 
 impl Fold for RegistryFold {
@@ -281,17 +291,26 @@ pub struct EthereumRpc<P> {
     provider: P,
     pool: AlloyAddress,
     registry: AlloyAddress,
+    profile: Profile,
     registry_engine: Mutex<Engine<RegistryFold>>,
 }
 
 impl<P> EthereumRpc<P> {
-    pub fn new(provider: P, pool: AlloyAddress, registry: AlloyAddress) -> Self {
-        let engine = Engine::new(RegistryFold::default(), REGISTRY_ENGINE_CONFIG)
+    /// `profile` must match the deployment at `pool` and `registry`: it fixes how the
+    /// replayed revocation tree hashes and which words the chain may return.
+    pub fn new(
+        provider: P,
+        pool: AlloyAddress,
+        registry: AlloyAddress,
+        profile: Profile,
+    ) -> Self {
+        let engine = Engine::new(RegistryFold::new(profile.hash), REGISTRY_ENGINE_CONFIG)
             .expect("registry engine config is a fixed, valid power of two");
         Self {
             provider,
             pool,
             registry,
+            profile,
             registry_engine: Mutex::new(engine),
         }
     }
@@ -302,26 +321,31 @@ fn rpc_err(e: ContractError) -> ChainError {
 }
 
 /// The one checked conversion every `Bytes32 <-> B256/U256/Address` helper below
-/// funnels through: a value at or above the BN254 modulus is rejected, the Rust twin
-/// of the contract's `requireCanonical`, never silently reduced.
-fn checked_bytes32(raw: [u8; 32]) -> Result<Bytes32, ChainError> {
+/// funnels through: under `Bn254FieldV1` a value at or above the BN254 modulus is
+/// rejected, the Rust twin of the contract's `requireCanonical`, never silently
+/// reduced.
+fn checked_bytes32(
+    enc: PublicInputEncoding,
+    raw: [u8; 32],
+) -> Result<Bytes32, ChainError> {
     let bytes = Bytes32::from(raw);
-    Fr::try_from(bytes).map_err(ChainError::NonCanonical)?;
+    enc.require_canonical(&[bytes])
+        .map_err(ChainError::NonCanonical)?;
     Ok(bytes)
 }
 
-fn bytes32_to_b256(value: Bytes32) -> Result<B256, ChainError> {
+fn bytes32_to_b256(enc: PublicInputEncoding, value: Bytes32) -> Result<B256, ChainError> {
     let raw: [u8; 32] = value.as_ref().try_into().expect("Bytes32 is 32 bytes");
-    checked_bytes32(raw)?;
+    checked_bytes32(enc, raw)?;
     Ok(B256::from(raw))
 }
 
-fn b256_to_bytes32(value: B256) -> Result<Bytes32, ChainError> {
-    checked_bytes32(value.0)
+fn b256_to_bytes32(enc: PublicInputEncoding, value: B256) -> Result<Bytes32, ChainError> {
+    checked_bytes32(enc, value.0)
 }
 
-fn bytes32_to_u256(value: Bytes32) -> Result<U256, ChainError> {
-    Ok(U256::from_be_bytes(bytes32_to_b256(value)?.0))
+fn bytes32_to_u256(enc: PublicInputEncoding, value: Bytes32) -> Result<U256, ChainError> {
+    Ok(U256::from_be_bytes(bytes32_to_b256(enc, value)?.0))
 }
 
 /// The reverse of `bytes32_to_u256`. No production call site needs it yet (every
@@ -329,8 +353,8 @@ fn bytes32_to_u256(value: Bytes32) -> Result<U256, ChainError> {
 /// converted through `u256_to_u64`, not a field element), so it is `cfg(test)`-only,
 /// kept for the round-trip test the port's canonicality contract calls for.
 #[cfg(test)]
-fn u256_to_bytes32(value: U256) -> Result<Bytes32, ChainError> {
-    checked_bytes32(value.to_be_bytes::<32>())
+fn u256_to_bytes32(enc: PublicInputEncoding, value: U256) -> Result<Bytes32, ChainError> {
+    checked_bytes32(enc, value.to_be_bytes::<32>())
 }
 
 fn u256_to_u64(value: U256) -> Result<u64, ChainError> {
@@ -363,6 +387,7 @@ fn address_from_alloy(address: AlloyAddress) -> Address {
 }
 
 fn deposit_params(
+    enc: PublicInputEncoding,
     proof: &CircuitProof,
     encrypted_notes: AlloyBytes,
 ) -> Result<IShieldedPool::DepositParams, ChainError> {
@@ -371,24 +396,28 @@ fn deposit_params(
     let pi = &proof.public_inputs;
     Ok(IShieldedPool::DepositParams {
         proof: AlloyBytes::from(proof.proof.clone()),
-        commitment: bytes32_to_b256(pi[idx::COMMITMENT])?,
-        token: bytes32_to_u256(pi[idx::TOKEN])?,
-        amount: bytes32_to_u256(pi[idx::AMOUNT])?,
-        attestationRoot: bytes32_to_b256(pi[idx::ATTESTATION_ROOT])?,
-        velocityNullifier: bytes32_to_b256(pi[idx::VELOCITY_NULLIFIER])?,
-        complianceCommitmentOut: bytes32_to_b256(pi[idx::COMPLIANCE_COMMITMENT_OUT])?,
-        epoch: bytes32_to_u256(pi[idx::EPOCH])?,
-        epochSeconds: bytes32_to_u256(pi[idx::EPOCH_SECONDS])?,
-        policySourceHash: bytes32_to_b256(pi[idx::POLICY_SOURCE_HASH])?,
-        commitmentRoot: bytes32_to_b256(pi[idx::COMMITMENT_ROOT])?,
-        attesterRevocationRoot: bytes32_to_b256(pi[idx::ATTESTER_REVOCATION_ROOT])?,
-        minAcceptedGeneration: bytes32_to_u256(pi[idx::MIN_ACCEPTED_GENERATION])?,
-        payloadCommitment: bytes32_to_b256(pi[idx::PAYLOAD_COMMITMENT])?,
+        commitment: bytes32_to_b256(enc, pi[idx::COMMITMENT])?,
+        token: bytes32_to_u256(enc, pi[idx::TOKEN])?,
+        amount: bytes32_to_u256(enc, pi[idx::AMOUNT])?,
+        attestationRoot: bytes32_to_b256(enc, pi[idx::ATTESTATION_ROOT])?,
+        velocityNullifier: bytes32_to_b256(enc, pi[idx::VELOCITY_NULLIFIER])?,
+        complianceCommitmentOut: bytes32_to_b256(
+            enc,
+            pi[idx::COMPLIANCE_COMMITMENT_OUT],
+        )?,
+        epoch: bytes32_to_u256(enc, pi[idx::EPOCH])?,
+        epochSeconds: bytes32_to_u256(enc, pi[idx::EPOCH_SECONDS])?,
+        policySourceHash: bytes32_to_b256(enc, pi[idx::POLICY_SOURCE_HASH])?,
+        commitmentRoot: bytes32_to_b256(enc, pi[idx::COMMITMENT_ROOT])?,
+        attesterRevocationRoot: bytes32_to_b256(enc, pi[idx::ATTESTER_REVOCATION_ROOT])?,
+        minAcceptedGeneration: bytes32_to_u256(enc, pi[idx::MIN_ACCEPTED_GENERATION])?,
+        payloadCommitment: bytes32_to_b256(enc, pi[idx::PAYLOAD_COMMITMENT])?,
         encryptedNotes: encrypted_notes,
     })
 }
 
 fn transfer_params(
+    enc: PublicInputEncoding,
     proof: &CircuitProof,
     encrypted_notes: AlloyBytes,
 ) -> Result<IShieldedPool::TransferParams, ChainError> {
@@ -397,25 +426,29 @@ fn transfer_params(
     let pi = &proof.public_inputs;
     Ok(IShieldedPool::TransferParams {
         proof: AlloyBytes::from(proof.proof.clone()),
-        nullifier0: bytes32_to_b256(pi[idx::NULLIFIER_0])?,
-        nullifier1: bytes32_to_b256(pi[idx::NULLIFIER_1])?,
-        commitmentOut0: bytes32_to_b256(pi[idx::COMMITMENT_OUT_0])?,
-        commitmentOut1: bytes32_to_b256(pi[idx::COMMITMENT_OUT_1])?,
-        commitmentRoot: bytes32_to_b256(pi[idx::COMMITMENT_ROOT])?,
-        velocityNullifier: bytes32_to_b256(pi[idx::VELOCITY_NULLIFIER])?,
-        complianceCommitmentOut: bytes32_to_b256(pi[idx::COMPLIANCE_COMMITMENT_OUT])?,
-        epoch: bytes32_to_u256(pi[idx::EPOCH])?,
-        epochSeconds: bytes32_to_u256(pi[idx::EPOCH_SECONDS])?,
-        policySourceHash: bytes32_to_b256(pi[idx::POLICY_SOURCE_HASH])?,
-        attestationRoot: bytes32_to_b256(pi[idx::ATTESTATION_ROOT])?,
-        attesterRevocationRoot: bytes32_to_b256(pi[idx::ATTESTER_REVOCATION_ROOT])?,
-        minAcceptedGeneration: bytes32_to_u256(pi[idx::MIN_ACCEPTED_GENERATION])?,
-        payloadCommitment: bytes32_to_b256(pi[idx::PAYLOAD_COMMITMENT])?,
+        nullifier0: bytes32_to_b256(enc, pi[idx::NULLIFIER_0])?,
+        nullifier1: bytes32_to_b256(enc, pi[idx::NULLIFIER_1])?,
+        commitmentOut0: bytes32_to_b256(enc, pi[idx::COMMITMENT_OUT_0])?,
+        commitmentOut1: bytes32_to_b256(enc, pi[idx::COMMITMENT_OUT_1])?,
+        commitmentRoot: bytes32_to_b256(enc, pi[idx::COMMITMENT_ROOT])?,
+        velocityNullifier: bytes32_to_b256(enc, pi[idx::VELOCITY_NULLIFIER])?,
+        complianceCommitmentOut: bytes32_to_b256(
+            enc,
+            pi[idx::COMPLIANCE_COMMITMENT_OUT],
+        )?,
+        epoch: bytes32_to_u256(enc, pi[idx::EPOCH])?,
+        epochSeconds: bytes32_to_u256(enc, pi[idx::EPOCH_SECONDS])?,
+        policySourceHash: bytes32_to_b256(enc, pi[idx::POLICY_SOURCE_HASH])?,
+        attestationRoot: bytes32_to_b256(enc, pi[idx::ATTESTATION_ROOT])?,
+        attesterRevocationRoot: bytes32_to_b256(enc, pi[idx::ATTESTER_REVOCATION_ROOT])?,
+        minAcceptedGeneration: bytes32_to_u256(enc, pi[idx::MIN_ACCEPTED_GENERATION])?,
+        payloadCommitment: bytes32_to_b256(enc, pi[idx::PAYLOAD_COMMITMENT])?,
         encryptedNotes: encrypted_notes,
     })
 }
 
 fn withdraw_params(
+    enc: PublicInputEncoding,
     proof: &CircuitProof,
     encrypted_notes: AlloyBytes,
 ) -> Result<IShieldedPool::WithdrawParams, ChainError> {
@@ -424,25 +457,29 @@ fn withdraw_params(
     let pi = &proof.public_inputs;
     Ok(IShieldedPool::WithdrawParams {
         proof: AlloyBytes::from(proof.proof.clone()),
-        nullifier: bytes32_to_b256(pi[idx::NULLIFIER])?,
-        token: bytes32_to_u256(pi[idx::TOKEN])?,
-        amount: bytes32_to_u256(pi[idx::AMOUNT])?,
+        nullifier: bytes32_to_b256(enc, pi[idx::NULLIFIER])?,
+        token: bytes32_to_u256(enc, pi[idx::TOKEN])?,
+        amount: bytes32_to_u256(enc, pi[idx::AMOUNT])?,
         recipient: bytes32_to_recipient(pi[idx::RECIPIENT])?,
-        commitmentRoot: bytes32_to_b256(pi[idx::COMMITMENT_ROOT])?,
-        velocityNullifier: bytes32_to_b256(pi[idx::VELOCITY_NULLIFIER])?,
-        complianceCommitmentOut: bytes32_to_b256(pi[idx::COMPLIANCE_COMMITMENT_OUT])?,
-        epoch: bytes32_to_u256(pi[idx::EPOCH])?,
-        epochSeconds: bytes32_to_u256(pi[idx::EPOCH_SECONDS])?,
-        policySourceHash: bytes32_to_b256(pi[idx::POLICY_SOURCE_HASH])?,
-        attestationRoot: bytes32_to_b256(pi[idx::ATTESTATION_ROOT])?,
-        attesterRevocationRoot: bytes32_to_b256(pi[idx::ATTESTER_REVOCATION_ROOT])?,
-        minAcceptedGeneration: bytes32_to_u256(pi[idx::MIN_ACCEPTED_GENERATION])?,
-        payloadCommitment: bytes32_to_b256(pi[idx::PAYLOAD_COMMITMENT])?,
+        commitmentRoot: bytes32_to_b256(enc, pi[idx::COMMITMENT_ROOT])?,
+        velocityNullifier: bytes32_to_b256(enc, pi[idx::VELOCITY_NULLIFIER])?,
+        complianceCommitmentOut: bytes32_to_b256(
+            enc,
+            pi[idx::COMPLIANCE_COMMITMENT_OUT],
+        )?,
+        epoch: bytes32_to_u256(enc, pi[idx::EPOCH])?,
+        epochSeconds: bytes32_to_u256(enc, pi[idx::EPOCH_SECONDS])?,
+        policySourceHash: bytes32_to_b256(enc, pi[idx::POLICY_SOURCE_HASH])?,
+        attestationRoot: bytes32_to_b256(enc, pi[idx::ATTESTATION_ROOT])?,
+        attesterRevocationRoot: bytes32_to_b256(enc, pi[idx::ATTESTER_REVOCATION_ROOT])?,
+        minAcceptedGeneration: bytes32_to_u256(enc, pi[idx::MIN_ACCEPTED_GENERATION])?,
+        payloadCommitment: bytes32_to_b256(enc, pi[idx::PAYLOAD_COMMITMENT])?,
         encryptedNotes: encrypted_notes,
     })
 }
 
 fn withdraw_blocked_params(
+    enc: PublicInputEncoding,
     proof: &CircuitProof,
 ) -> Result<IShieldedPool::WithdrawBlockedParams, ChainError> {
     use crate::domain::public_inputs::ungated_withdraw as idx;
@@ -450,11 +487,11 @@ fn withdraw_blocked_params(
     let pi = &proof.public_inputs;
     Ok(IShieldedPool::WithdrawBlockedParams {
         proof: AlloyBytes::from(proof.proof.clone()),
-        nullifier: bytes32_to_b256(pi[idx::NULLIFIER])?,
-        token: bytes32_to_u256(pi[idx::TOKEN])?,
-        amount: bytes32_to_u256(pi[idx::AMOUNT])?,
+        nullifier: bytes32_to_b256(enc, pi[idx::NULLIFIER])?,
+        token: bytes32_to_u256(enc, pi[idx::TOKEN])?,
+        amount: bytes32_to_u256(enc, pi[idx::AMOUNT])?,
         recipient: bytes32_to_recipient(pi[idx::RECIPIENT])?,
-        commitmentRoot: bytes32_to_b256(pi[idx::COMMITMENT_ROOT])?,
+        commitmentRoot: bytes32_to_b256(enc, pi[idx::COMMITMENT_ROOT])?,
     })
 }
 
@@ -471,9 +508,10 @@ impl<P: Provider + Clone + Send + Sync + 'static> ChainReader for EthereumRpc<P>
         &self,
     ) -> impl Future<Output = Result<Bytes32, ChainError>> + Send {
         let pool = IShieldedPool::new(self.pool, self.provider.clone());
+        let enc = self.profile.public_inputs;
         async move {
             let root = pool.commitmentRoot().call().await.map_err(rpc_err)?;
-            b256_to_bytes32(root)
+            b256_to_bytes32(enc, root)
         }
     }
 
@@ -482,8 +520,9 @@ impl<P: Provider + Clone + Send + Sync + 'static> ChainReader for EthereumRpc<P>
         root: Bytes32,
     ) -> impl Future<Output = Result<bool, ChainError>> + Send {
         let pool = IShieldedPool::new(self.pool, self.provider.clone());
+        let enc = self.profile.public_inputs;
         async move {
-            let root = bytes32_to_b256(root)?;
+            let root = bytes32_to_b256(enc, root)?;
             pool.isKnownRoot(root).call().await.map_err(rpc_err)
         }
     }
@@ -492,6 +531,7 @@ impl<P: Provider + Clone + Send + Sync + 'static> ChainReader for EthereumRpc<P>
         &self,
     ) -> impl Future<Output = Result<RegistrySnapshot, ChainError>> + Send {
         let registry = IAttestationRegistry::new(self.registry, self.provider.clone());
+        let enc = self.profile.public_inputs;
         async move {
             let attestation_root =
                 registry.attestationRoot().call().await.map_err(rpc_err)?;
@@ -506,8 +546,8 @@ impl<P: Provider + Clone + Send + Sync + 'static> ChainReader for EthereumRpc<P>
                 .await
                 .map_err(rpc_err)?;
             Ok(RegistrySnapshot {
-                attestation_root: b256_to_bytes32(attestation_root)?,
-                attester_revocation_root: b256_to_bytes32(attester_revocation_root)?,
+                attestation_root: b256_to_bytes32(enc, attestation_root)?,
+                attester_revocation_root: b256_to_bytes32(enc, attester_revocation_root)?,
                 min_accepted_generation: u256_to_u64(min_accepted_generation)?,
             })
         }
@@ -517,11 +557,12 @@ impl<P: Provider + Clone + Send + Sync + 'static> ChainReader for EthereumRpc<P>
         &self,
     ) -> impl Future<Output = Result<PolicyPair, ChainError>> + Send {
         let pool = IShieldedPool::new(self.pool, self.provider.clone());
+        let enc = self.profile.public_inputs;
         async move {
             let result = pool.effectivePolicy().call().await.map_err(rpc_err)?;
             Ok(PolicyPair {
                 verifier: address_from_alloy(result.verifier),
-                policy_source_hash: b256_to_bytes32(result.sourceHash)?,
+                policy_source_hash: b256_to_bytes32(enc, result.sourceHash)?,
             })
         }
     }
@@ -531,8 +572,9 @@ impl<P: Provider + Clone + Send + Sync + 'static> ChainReader for EthereumRpc<P>
         nullifier: Bytes32,
     ) -> impl Future<Output = Result<bool, ChainError>> + Send {
         let pool = IShieldedPool::new(self.pool, self.provider.clone());
+        let enc = self.profile.public_inputs;
         async move {
-            let n = bytes32_to_b256(nullifier)?;
+            let n = bytes32_to_b256(enc, nullifier)?;
             pool.nullifiers(n).call().await.map_err(rpc_err)
         }
     }
@@ -571,7 +613,11 @@ impl<P: Provider + Clone + Send + Sync + 'static> ChainWriter for EthereumRpc<P>
     ) -> impl Future<Output = Result<TxHash, ChainError>> + Send {
         let provider = self.provider.clone();
         let pool_addr = self.pool;
-        let params = deposit_params(proof, AlloyBytes::from(encrypted_payload.to_vec()));
+        let params = deposit_params(
+            self.profile.public_inputs,
+            proof,
+            AlloyBytes::from(encrypted_payload.to_vec()),
+        );
         async move {
             let pool = IShieldedPool::new(pool_addr, provider);
             let pending = pool
@@ -591,7 +637,11 @@ impl<P: Provider + Clone + Send + Sync + 'static> ChainWriter for EthereumRpc<P>
     ) -> impl Future<Output = Result<TxHash, ChainError>> + Send {
         let provider = self.provider.clone();
         let pool_addr = self.pool;
-        let params = transfer_params(proof, AlloyBytes::from(encrypted_payload.to_vec()));
+        let params = transfer_params(
+            self.profile.public_inputs,
+            proof,
+            AlloyBytes::from(encrypted_payload.to_vec()),
+        );
         async move {
             let pool = IShieldedPool::new(pool_addr, provider);
             let pending = pool
@@ -611,7 +661,11 @@ impl<P: Provider + Clone + Send + Sync + 'static> ChainWriter for EthereumRpc<P>
     ) -> impl Future<Output = Result<TxHash, ChainError>> + Send {
         let provider = self.provider.clone();
         let pool_addr = self.pool;
-        let params = withdraw_params(proof, AlloyBytes::from(encrypted_payload.to_vec()));
+        let params = withdraw_params(
+            self.profile.public_inputs,
+            proof,
+            AlloyBytes::from(encrypted_payload.to_vec()),
+        );
         async move {
             let pool = IShieldedPool::new(pool_addr, provider);
             let pending = pool
@@ -630,7 +684,7 @@ impl<P: Provider + Clone + Send + Sync + 'static> ChainWriter for EthereumRpc<P>
     ) -> impl Future<Output = Result<TxHash, ChainError>> + Send {
         let provider = self.provider.clone();
         let pool_addr = self.pool;
-        let params = withdraw_blocked_params(proof);
+        let params = withdraw_blocked_params(self.profile.public_inputs, proof);
         async move {
             let pool = IShieldedPool::new(pool_addr, provider);
             let pending = pool
@@ -649,8 +703,9 @@ impl<P: Provider + Clone + Send + Sync + 'static> ChainWriter for EthereumRpc<P>
     ) -> impl Future<Output = Result<TxHash, ChainError>> + Send {
         let provider = self.provider.clone();
         let pool_addr = self.pool;
+        let enc = self.profile.public_inputs;
         async move {
-            let n = bytes32_to_b256(nullifier)?;
+            let n = bytes32_to_b256(enc, nullifier)?;
             let pool = IShieldedPool::new(pool_addr, provider);
             let pending = pool
                 .claimBlocked(n)
@@ -856,7 +911,7 @@ impl<P: Provider + Clone + Send + Sync + 'static> EthereumRpc<P> {
                 .registry_engine
                 .lock()
                 .expect("registry engine lock poisoned");
-            engine.reset(RegistryFold::default());
+            engine.reset(RegistryFold::new(self.profile.hash));
         }
         let batch = self.fetch_registry_batch(None).await?;
         let mut engine = self
@@ -878,7 +933,8 @@ impl<P: Provider + Clone + Send + Sync + 'static> AttestationSource for Ethereum
         // `subjectPubkeyHash` is `owner_pubkey` itself, not a further hash of it: the
         // contract's leaf is `PoseidonT6(subjectPubkeyHash, msg.sender, ...)`, matching
         // `domain::attestation::AttestationLeaf::hash`.
-        let subject = bytes32_to_b256(owner_pubkey.as_bytes32())?;
+        let subject =
+            bytes32_to_b256(self.profile.public_inputs, owner_pubkey.as_bytes32())?;
         self.sync_registry().await?;
 
         let engine = self
@@ -913,6 +969,8 @@ mod tests {
     use chainfold::BlockRef;
 
     use super::*;
+
+    const ENC: PublicInputEncoding = PublicInputEncoding::Bn254FieldV1;
 
     /// One `AttesterAdded` log, sited at `(block, log_index)`.
     fn attester_added_log(
@@ -986,8 +1044,8 @@ mod tests {
     #[test]
     fn bytes32_to_u256_round_trips_below_the_modulus() {
         let bytes = Bytes32::from([7u8; 32]);
-        let value = bytes32_to_u256(bytes).expect("below modulus");
-        let back = u256_to_bytes32(value).expect("round trip");
+        let value = bytes32_to_u256(ENC, bytes).expect("below modulus");
+        let back = u256_to_bytes32(ENC, value).expect("round trip");
         assert_eq!(back, bytes);
     }
 
@@ -999,7 +1057,7 @@ mod tests {
             .expect("32 bytes");
         let at_modulus = Bytes32::from(modulus_bytes);
         assert!(matches!(
-            bytes32_to_u256(at_modulus),
+            bytes32_to_u256(ENC, at_modulus),
             Err(ChainError::NonCanonical(_))
         ));
     }
@@ -1009,7 +1067,7 @@ mod tests {
         let mut above = shielded_pool_compliance_core::BN254_MODULUS.to_bytes_be();
         *above.last_mut().unwrap() += 1;
         let bytes = Bytes32::from(<[u8; 32]>::try_from(above).unwrap());
-        assert!(bytes32_to_u256(bytes).is_err());
+        assert!(bytes32_to_u256(ENC, bytes).is_err());
     }
 
     #[test]
@@ -1021,27 +1079,27 @@ mod tests {
             public_inputs: public_inputs.clone(),
         };
         let params =
-            deposit_params(&proof, AlloyBytes::new()).expect("all inputs canonical");
+            deposit_params(ENC, &proof, AlloyBytes::new()).expect("all inputs canonical");
         use crate::domain::public_inputs::deposit as idx;
         assert_eq!(
             params.commitment,
-            bytes32_to_b256(public_inputs[idx::COMMITMENT]).unwrap()
+            bytes32_to_b256(ENC, public_inputs[idx::COMMITMENT]).unwrap()
         );
         assert_eq!(
             params.token,
-            bytes32_to_u256(public_inputs[idx::TOKEN]).unwrap()
+            bytes32_to_u256(ENC, public_inputs[idx::TOKEN]).unwrap()
         );
         assert_eq!(
             params.amount,
-            bytes32_to_u256(public_inputs[idx::AMOUNT]).unwrap()
+            bytes32_to_u256(ENC, public_inputs[idx::AMOUNT]).unwrap()
         );
         assert_eq!(
             params.minAcceptedGeneration,
-            bytes32_to_u256(public_inputs[idx::MIN_ACCEPTED_GENERATION]).unwrap()
+            bytes32_to_u256(ENC, public_inputs[idx::MIN_ACCEPTED_GENERATION]).unwrap()
         );
         assert_eq!(
             params.payloadCommitment,
-            bytes32_to_b256(public_inputs[idx::PAYLOAD_COMMITMENT]).unwrap()
+            bytes32_to_b256(ENC, public_inputs[idx::PAYLOAD_COMMITMENT]).unwrap()
         );
         assert_eq!(params.proof.as_ref(), proof.proof.as_slice());
     }
@@ -1054,28 +1112,28 @@ mod tests {
             proof: vec![],
             public_inputs: public_inputs.clone(),
         };
-        let params =
-            transfer_params(&proof, AlloyBytes::new()).expect("all inputs canonical");
+        let params = transfer_params(ENC, &proof, AlloyBytes::new())
+            .expect("all inputs canonical");
         use crate::domain::public_inputs::transfer as idx;
         assert_eq!(
             params.nullifier0,
-            bytes32_to_b256(public_inputs[idx::NULLIFIER_0]).unwrap()
+            bytes32_to_b256(ENC, public_inputs[idx::NULLIFIER_0]).unwrap()
         );
         assert_eq!(
             params.nullifier1,
-            bytes32_to_b256(public_inputs[idx::NULLIFIER_1]).unwrap()
+            bytes32_to_b256(ENC, public_inputs[idx::NULLIFIER_1]).unwrap()
         );
         assert_eq!(
             params.commitmentOut1,
-            bytes32_to_b256(public_inputs[idx::COMMITMENT_OUT_1]).unwrap()
+            bytes32_to_b256(ENC, public_inputs[idx::COMMITMENT_OUT_1]).unwrap()
         );
         assert_eq!(
             params.attesterRevocationRoot,
-            bytes32_to_b256(public_inputs[idx::ATTESTER_REVOCATION_ROOT]).unwrap()
+            bytes32_to_b256(ENC, public_inputs[idx::ATTESTER_REVOCATION_ROOT]).unwrap()
         );
         assert_eq!(
             params.payloadCommitment,
-            bytes32_to_b256(public_inputs[idx::PAYLOAD_COMMITMENT]).unwrap()
+            bytes32_to_b256(ENC, public_inputs[idx::PAYLOAD_COMMITMENT]).unwrap()
         );
     }
 
@@ -1091,20 +1149,20 @@ mod tests {
             proof: vec![1, 2, 3],
             public_inputs: public_inputs.clone(),
         };
-        let params =
-            withdraw_params(&proof, AlloyBytes::new()).expect("all inputs canonical");
+        let params = withdraw_params(ENC, &proof, AlloyBytes::new())
+            .expect("all inputs canonical");
         assert_eq!(params.recipient, AlloyAddress::from_slice(&[0x11; 20]));
         assert_eq!(
             params.token,
-            bytes32_to_u256(public_inputs[idx::TOKEN]).unwrap()
+            bytes32_to_u256(ENC, public_inputs[idx::TOKEN]).unwrap()
         );
         assert_eq!(
             params.nullifier,
-            bytes32_to_b256(public_inputs[idx::NULLIFIER]).unwrap()
+            bytes32_to_b256(ENC, public_inputs[idx::NULLIFIER]).unwrap()
         );
         assert_eq!(
             params.payloadCommitment,
-            bytes32_to_b256(public_inputs[idx::PAYLOAD_COMMITMENT]).unwrap()
+            bytes32_to_b256(ENC, public_inputs[idx::PAYLOAD_COMMITMENT]).unwrap()
         );
     }
 
@@ -1119,11 +1177,11 @@ mod tests {
             proof: vec![9, 9],
             public_inputs: public_inputs.clone(),
         };
-        let params = withdraw_blocked_params(&proof).expect("all inputs canonical");
+        let params = withdraw_blocked_params(ENC, &proof).expect("all inputs canonical");
         assert_eq!(params.recipient, AlloyAddress::from_slice(&[0x22; 20]));
         assert_eq!(
             params.commitmentRoot,
-            bytes32_to_b256(public_inputs[idx::COMMITMENT_ROOT]).unwrap()
+            bytes32_to_b256(ENC, public_inputs[idx::COMMITMENT_ROOT]).unwrap()
         );
     }
 
@@ -1171,8 +1229,11 @@ mod tests {
                 group.iter().map(|(_, i, e)| (*i, e.clone())),
             );
         }
-        let mut engine = Engine::new(RegistryFold::default(), REGISTRY_ENGINE_CONFIG)
-            .expect("valid config");
+        let mut engine = Engine::new(
+            RegistryFold::new(HashScheme::PoseidonBn254V1),
+            REGISTRY_ENGINE_CONFIG,
+        )
+        .expect("valid config");
         engine.apply_batch(&batch)?;
         Ok(engine)
     }

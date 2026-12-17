@@ -9,18 +9,22 @@ use std::{
     sync::OnceLock,
 };
 
+#[cfg(feature = "bb-prover")]
+use shielded_pool_compliance::adapters::bb_prover::BbProver;
 #[cfg(feature = "test-mocks")]
 use shielded_pool_compliance::adapters::mock_prover::MockProver;
 use shielded_pool_compliance::{
-    adapters::bb_prover::BbProver,
     error::ProverError,
     ports::prover::{
         Circuit,
         CircuitProof,
         ProofRequest,
+        ProofSystem,
         Prover,
     },
 };
+
+use super::PROFILE;
 
 pub fn use_mock_proofs() -> bool {
     matches!(
@@ -32,7 +36,12 @@ pub fn use_mock_proofs() -> bool {
 pub enum TestProver {
     #[cfg(feature = "test-mocks")]
     Mock(MockProver),
+    #[cfg(feature = "bb-prover")]
     Real(Box<BbProver>),
+    /// Keeps the enum inhabited in a build with neither backend, where `prover()`
+    /// panics before any value exists.
+    #[cfg(not(any(feature = "test-mocks", feature = "bb-prover")))]
+    Unavailable(std::convert::Infallible),
 }
 
 #[cfg(feature = "test-mocks")]
@@ -55,13 +64,28 @@ pub fn tool_path(var: &str, home_relative: &str) -> PathBuf {
     }
 }
 
+#[cfg(feature = "bb-prover")]
 fn real_prover() -> TestProver {
-    let prover = BbProver::new(
-        tool_path("NARGO_PATH", ".nargo/bin/nargo"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-    )
-    .expect("start the barretenberg backend");
-    TestProver::Real(Box::new(prover))
+    match PROFILE.proof_system {
+        ProofSystem::UltraHonkV1 => {
+            let prover = BbProver::new(
+                tool_path("NARGO_PATH", ".nargo/bin/nargo"),
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            )
+            .expect("start the barretenberg backend");
+            TestProver::Real(Box::new(prover))
+        }
+    }
+}
+
+#[cfg(not(feature = "bb-prover"))]
+fn real_prover() -> TestProver {
+    match PROFILE.proof_system {
+        ProofSystem::UltraHonkV1 => panic!(
+            "real UltraHonk proofs need --features bb-prover; set VCCM_USE_MOCK_PROOFS \
+             to run on the mock prover"
+        ),
+    }
 }
 
 /// One prover per test process. `nargo execute` writes the workspace-shared
@@ -79,12 +103,20 @@ pub fn prover() -> &'static TestProver {
     })
 }
 
+// With neither backend the only arm is `Unavailable`, which never reads its inputs.
+#[cfg_attr(
+    not(any(feature = "test-mocks", feature = "bb-prover")),
+    allow(unused_variables)
+)]
 impl Prover for TestProver {
     fn prove(&self, request: &ProofRequest) -> Result<CircuitProof, ProverError> {
         match self {
             #[cfg(feature = "test-mocks")]
             Self::Mock(p) => p.prove(request),
+            #[cfg(feature = "bb-prover")]
             Self::Real(p) => p.prove(request),
+            #[cfg(not(any(feature = "test-mocks", feature = "bb-prover")))]
+            Self::Unavailable(never) => match *never {},
         }
     }
 
@@ -96,7 +128,10 @@ impl Prover for TestProver {
         match self {
             #[cfg(feature = "test-mocks")]
             Self::Mock(p) => p.verify(circuit, proof),
+            #[cfg(feature = "bb-prover")]
             Self::Real(p) => p.verify(circuit, proof),
+            #[cfg(not(any(feature = "test-mocks", feature = "bb-prover")))]
+            Self::Unavailable(never) => match *never {},
         }
     }
 }

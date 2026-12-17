@@ -411,6 +411,9 @@ mod tests {
     const COMMITMENT_DEPTH: usize = crate::MAX_COMMITMENT_TREE_DEPTH as usize;
     const ATTESTATION_DEPTH: usize = crate::MAX_ATTESTATION_TREE_DEPTH as usize;
     const REVOCATION_DEPTH: usize = crate::ATTESTER_TREE_DEPTH as usize;
+    const PROFILE: crate::profile::Profile =
+        crate::profile::Profile::ULTRAHONK_POSEIDON_V1;
+    const SCHEME: crate::hash::HashScheme = PROFILE.hash;
 
     fn short_path() -> MerklePath {
         MerklePath::new(vec![
@@ -705,12 +708,14 @@ mod tests {
             outputs: [
                 crate::domain::witness::OutputNoteWitness {
                     amount: 5,
-                    owner: SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(),
+                    owner: SpendingKey::random(&mut rand::rng())
+                        .derive_owner_pubkey(SCHEME),
                     salt: Bytes32::from([13u8; 32]),
                 },
                 crate::domain::witness::OutputNoteWitness {
                     amount: 5,
-                    owner: SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(),
+                    owner: SpendingKey::random(&mut rand::rng())
+                        .derive_owner_pubkey(SCHEME),
                     salt: Bytes32::from([14u8; 32]),
                 },
             ],
@@ -770,12 +775,14 @@ mod tests {
             outputs: [
                 crate::domain::witness::OutputNoteWitness {
                     amount: 5,
-                    owner: SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(),
+                    owner: SpendingKey::random(&mut rand::rng())
+                        .derive_owner_pubkey(SCHEME),
                     salt: Bytes32::from([14u8; 32]),
                 },
                 crate::domain::witness::OutputNoteWitness {
                     amount: 10,
-                    owner: SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(),
+                    owner: SpendingKey::random(&mut rand::rng())
+                        .derive_owner_pubkey(SCHEME),
                     salt: Bytes32::from([15u8; 32]),
                 },
             ],

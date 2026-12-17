@@ -19,7 +19,6 @@ use std::{
     time::Instant,
 };
 
-use ark_bn254::Fr;
 use tempfile::TempDir;
 
 use shielded_pool_compliance::{
@@ -48,7 +47,6 @@ use shielded_pool_compliance::{
         public_inputs::{
             deposit,
             gated_withdraw,
-            require_canonical,
             transfer,
             ungated_withdraw,
         },
@@ -66,6 +64,7 @@ use shielded_pool_compliance::{
     },
     policy::{
         Policy,
+        PolicyVersion,
         commit::state_tag,
         reference::ReferencePolicy,
         source_hash::policy_source_hash,
@@ -89,6 +88,10 @@ use shielded_pool_compliance::{
     },
 };
 
+const PROFILE: shielded_pool_compliance::profile::Profile =
+    shielded_pool_compliance::profile::Profile::ULTRAHONK_POSEIDON_V1;
+const SCHEME: shielded_pool_compliance::hash::HashScheme = PROFILE.hash;
+
 type CommitmentTree = RotorMerkleTree<32>;
 type AttestationTree = RotorMerkleTree<20>;
 
@@ -111,9 +114,11 @@ struct World {
 fn new_world() -> World {
     let commitments_dir = tempfile::tempdir().expect("tempdir");
     let attestations_dir = tempfile::tempdir().expect("tempdir");
-    let commitments = CommitmentTree::open(commitments_dir.path()).expect("open tree");
-    let attestations = AttestationTree::open(attestations_dir.path()).expect("open tree");
-    let mut revocations = RevocationTree::new();
+    let commitments =
+        CommitmentTree::open(SCHEME, commitments_dir.path()).expect("open tree");
+    let attestations =
+        AttestationTree::open(SCHEME, attestations_dir.path()).expect("open tree");
+    let mut revocations = RevocationTree::new(SCHEME);
     let attester = Address::from([0xaa; 20]);
     revocations.add_attester(attester).expect("tree has room");
 
@@ -123,11 +128,11 @@ fn new_world() -> World {
     // with a made-up `policy_source_hash` fails "policy_source_hash mismatch" at
     // proving time even though it is otherwise well-formed.
     let policy_nr =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("circuits/lib/src/policy.nr");
-    let source_hash_fr =
-        policy_source_hash(&policy_nr).expect("read circuits/lib/src/policy.nr");
-    let policy_source_hash = Bytes32::from(source_hash_fr);
-    let tag = Bytes32::from(state_tag::<ReferencePolicy>(source_hash_fr));
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(PolicyVersion::V1.source_path());
+    let policy_source_hash =
+        policy_source_hash(SCHEME, &policy_nr).expect("read circuits/lib/src/policy.nr");
+    let tag = state_tag::<ReferencePolicy>(SCHEME, policy_source_hash)
+        .expect("a Poseidon source hash is canonical");
 
     World {
         _commitments_dir: commitments_dir,
@@ -158,7 +163,7 @@ fn insert_attestation_leaf(
         issued_at,
         expires_at,
     }
-    .hash()
+    .hash(SCHEME)
     .expect("canonical owner pubkey");
     attestations
         .insert(leaf)
@@ -203,9 +208,9 @@ fn base_compliance_witness(epoch: Epoch, salt_out: Bytes32) -> ComplianceWitness
         epoch_in: epoch,
         prev: ReferencePolicy::zero(),
         flags_in: 0,
-        cp_in: [Bytes32::from(*shielded_pool_compliance::NO_COUNTERPARTY); 2],
+        cp_in: [*shielded_pool_compliance::NO_COUNTERPARTY; 2],
         amt_in: [0, 0],
-        exit_in: Bytes32::from(*shielded_pool_compliance::NO_EXIT),
+        exit_in: *shielded_pool_compliance::NO_EXIT,
         salt_in: Bytes32::from([0u8; 32]),
         salt_out,
         cn_proof: MerklePath::new(vec![]),
@@ -215,7 +220,7 @@ fn base_compliance_witness(epoch: Epoch, salt_out: Bytes32) -> ComplianceWitness
 fn build_deposit_witness() -> DepositWitness {
     let world = new_world();
     let alice_sk = SpendingKey::random(&mut rand::rng());
-    let alice = alice_sk.derive_owner_pubkey();
+    let alice = alice_sk.derive_owner_pubkey(SCHEME);
     let (generation, issued_at, expires_at) = (Generation(1), 0u64, u64::MAX);
     let leaf = insert_attestation_leaf(
         &world.attestations,
@@ -231,25 +236,22 @@ fn build_deposit_witness() -> DepositWitness {
     let seq = Seq(0);
     let amount = 1_000u64;
 
-    let tx =
-        tx_facts::deposit(epoch, seq, world.token, alice, amount).expect("canonical");
+    let tx = tx_facts::deposit(SCHEME, epoch, seq, world.token, alice, amount)
+        .expect("canonical");
     let prev_state = ReferencePolicy::zero();
     let next_state = ReferencePolicy::advance(prev_state, &tx).expect("no overflow");
     let flags =
         ReferencePolicy::evaluate(&tx, prev_state, next_state).expect("never blocks");
 
     let output_note = Note::new(world.token, amount, alice, &mut rand::rng());
-    let commitment = output_note.commitment().expect("canonical");
-    let velocity_nullifier = VelocityNullifier::derive(&alice_sk, epoch, seq).0;
+    let commitment = output_note.commitment(SCHEME).expect("canonical");
+    let velocity_nullifier = VelocityNullifier::derive(SCHEME, &alice_sk, epoch, seq).0;
     // `circuits/deposit/src/main.nr` calls `compliance::run(.., tx, amount, 0)`: the
     // deposited amount is the compliance gadget's `amount_out_0`, not 0.
     let facts = Facts {
-        counterparty: [
-            Bytes32::from(tx.counterparty[0]),
-            Bytes32::from(tx.counterparty[1]),
-        ],
+        counterparty: tx.counterparty,
         amount_out: [amount, 0],
-        exit: Bytes32::from(tx.exit),
+        exit: tx.exit,
     };
     let new_salt = random_salt(&mut rand::rng());
     let new_note = ComplianceNote::<ReferencePolicy> {
@@ -266,16 +268,17 @@ fn build_deposit_witness() -> DepositWitness {
         state: next_state,
         facts,
     };
-    let compliance_commitment_out = new_note.commitment(world.tag).expect("canonical");
+    let compliance_commitment_out =
+        new_note.commitment(SCHEME, world.tag).expect("canonical");
 
     // This benchmark never ships a real `encryptedNotes` payload, but
     // `payload_commitment` still has to be derived from whatever payload would
     // ship, not the reverse, so an empty payload's commitment goes here.
-    let payload_commitment = Payload::default().commitment();
+    let payload_commitment = Payload::new(PROFILE.payload, vec![]).commitment(SCHEME);
 
     let public = deposit::Fields {
         commitment,
-        token: Bytes32::from(tx.token),
+        token: tx.token,
         amount,
         attestation_root,
         velocity_nullifier,
@@ -288,7 +291,10 @@ fn build_deposit_witness() -> DepositWitness {
         min_accepted_generation: 1,
         payload_commitment,
     };
-    require_canonical(&public.ordered()).expect("canonical public inputs");
+    PROFILE
+        .public_inputs
+        .require_canonical(&public.ordered())
+        .expect("canonical public inputs");
 
     DepositWitness {
         public,
@@ -302,8 +308,8 @@ fn build_deposit_witness() -> DepositWitness {
 fn build_transfer_witness() -> TransferWitness {
     let world = new_world();
     let alice_sk = SpendingKey::random(&mut rand::rng());
-    let alice = alice_sk.derive_owner_pubkey();
-    let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey();
+    let alice = alice_sk.derive_owner_pubkey(SCHEME);
+    let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
     let (generation, issued_at, expires_at) = (Generation(1), 0u64, u64::MAX);
 
     let alice_leaf = insert_attestation_leaf(
@@ -327,7 +333,7 @@ fn build_transfer_witness() -> TransferWitness {
     let spent_note = Note::new(world.token, 10_000, alice, &mut rand::rng());
     let spent_index = world
         .commitments
-        .insert(spent_note.commitment().expect("canonical"))
+        .insert(spent_note.commitment(SCHEME).expect("canonical"))
         .expect("insert");
     let commitment_root = world.commitments.root().expect("nonempty");
 
@@ -338,8 +344,16 @@ fn build_transfer_witness() -> TransferWitness {
     // amount_out_1 exactly: the spent note carries 10,000, so the two outputs must
     // sum to 10,000 too.
     let amount_out = [400u64, 10_000u64 - 400];
-    let tx = tx_facts::transfer(epoch, seq, world.token, alice, owner_out, amount_out)
-        .expect("canonical");
+    let tx = tx_facts::transfer(
+        SCHEME,
+        epoch,
+        seq,
+        world.token,
+        alice,
+        owner_out,
+        amount_out,
+    )
+    .expect("canonical");
     let prev_state = ReferencePolicy::zero();
     let next_state = ReferencePolicy::advance(prev_state, &tx).expect("no overflow");
     let flags =
@@ -350,17 +364,14 @@ fn build_transfer_witness() -> TransferWitness {
         Note::new(world.token, amount_out[1], owner_out[1], &mut rand::rng()),
     ];
     let commitment_out = [
-        output_notes[0].commitment().expect("canonical"),
-        output_notes[1].commitment().expect("canonical"),
+        output_notes[0].commitment(SCHEME).expect("canonical"),
+        output_notes[1].commitment(SCHEME).expect("canonical"),
     ];
-    let velocity_nullifier = VelocityNullifier::derive(&alice_sk, epoch, seq).0;
+    let velocity_nullifier = VelocityNullifier::derive(SCHEME, &alice_sk, epoch, seq).0;
     let facts = Facts {
-        counterparty: [
-            Bytes32::from(tx.counterparty[0]),
-            Bytes32::from(tx.counterparty[1]),
-        ],
+        counterparty: tx.counterparty,
         amount_out,
-        exit: Bytes32::from(tx.exit),
+        exit: tx.exit,
     };
     let new_salt = random_salt(&mut rand::rng());
     let new_note = ComplianceNote::<ReferencePolicy> {
@@ -372,16 +383,19 @@ fn build_transfer_witness() -> TransferWitness {
         state: next_state,
         facts,
     };
-    let compliance_commitment_out = new_note.commitment(world.tag).expect("canonical");
+    let compliance_commitment_out =
+        new_note.commitment(SCHEME, world.tag).expect("canonical");
 
-    let nullifier_0 = spent_note.nullifier(&alice_sk).expect("canonical");
+    let nullifier_0 = spent_note.nullifier(SCHEME, &alice_sk).expect("canonical");
     let padding_note = Note::zero(world.token, alice, &mut rand::rng());
-    let nullifier_1 = padding_note.nullifier(&alice_sk).expect("canonical");
+    let nullifier_1 = padding_note
+        .nullifier(SCHEME, &alice_sk)
+        .expect("canonical");
 
     // This benchmark never ships a real `encryptedNotes` payload, but
     // `payload_commitment` still has to be derived from whatever payload would
     // ship, not the reverse, so an empty payload's commitment goes here.
-    let payload_commitment = Payload::default().commitment();
+    let payload_commitment = Payload::new(PROFILE.payload, vec![]).commitment(SCHEME);
 
     let public = transfer::Fields {
         nullifier_0,
@@ -399,7 +413,10 @@ fn build_transfer_witness() -> TransferWitness {
         min_accepted_generation: 1,
         payload_commitment,
     };
-    require_canonical(&public.ordered()).expect("canonical public inputs");
+    PROFILE
+        .public_inputs
+        .require_canonical(&public.ordered())
+        .expect("canonical public inputs");
 
     let inputs = [
         InputNoteWitness {
@@ -446,7 +463,7 @@ fn build_transfer_witness() -> TransferWitness {
 fn build_withdraw_witness() -> WithdrawWitness {
     let world = new_world();
     let alice_sk = SpendingKey::random(&mut rand::rng());
-    let alice = alice_sk.derive_owner_pubkey();
+    let alice = alice_sk.derive_owner_pubkey(SCHEME);
     let (generation, issued_at, expires_at) = (Generation(1), 0u64, u64::MAX);
     let leaf = insert_attestation_leaf(
         &world.attestations,
@@ -461,7 +478,7 @@ fn build_withdraw_witness() -> WithdrawWitness {
     let spent_note = Note::new(world.token, 5_000, alice, &mut rand::rng());
     let spent_index = world
         .commitments
-        .insert(spent_note.commitment().expect("canonical"))
+        .insert(spent_note.commitment(SCHEME).expect("canonical"))
         .expect("insert");
     let commitment_root = world.commitments.root().expect("nonempty");
 
@@ -469,24 +486,29 @@ fn build_withdraw_witness() -> WithdrawWitness {
     let seq = Seq(0);
     let amount = 5_000u64;
     let recipient = Address::from([0x33; 20]);
-    let tx = tx_facts::gated_withdraw(epoch, seq, world.token, alice, amount, recipient)
-        .expect("canonical");
+    let tx = tx_facts::gated_withdraw(
+        SCHEME,
+        epoch,
+        seq,
+        world.token,
+        alice,
+        amount,
+        recipient,
+    )
+    .expect("canonical");
     let prev_state = ReferencePolicy::zero();
     let next_state = ReferencePolicy::advance(prev_state, &tx).expect("no overflow");
     let flags =
         ReferencePolicy::evaluate(&tx, prev_state, next_state).expect("never blocks");
 
-    let nullifier = spent_note.nullifier(&alice_sk).expect("canonical");
-    let velocity_nullifier = VelocityNullifier::derive(&alice_sk, epoch, seq).0;
+    let nullifier = spent_note.nullifier(SCHEME, &alice_sk).expect("canonical");
+    let velocity_nullifier = VelocityNullifier::derive(SCHEME, &alice_sk, epoch, seq).0;
     // `circuits/withdraw/src/main.nr` calls `compliance::run(.., tx, amount, 0)`: the
     // withdrawn amount is the compliance gadget's `amount_out_0`, not 0.
     let facts = Facts {
-        counterparty: [
-            Bytes32::from(tx.counterparty[0]),
-            Bytes32::from(tx.counterparty[1]),
-        ],
+        counterparty: tx.counterparty,
         amount_out: [amount, 0],
-        exit: Bytes32::from(tx.exit),
+        exit: tx.exit,
     };
     let new_salt = random_salt(&mut rand::rng());
     let new_note = ComplianceNote::<ReferencePolicy> {
@@ -498,18 +520,19 @@ fn build_withdraw_witness() -> WithdrawWitness {
         state: next_state,
         facts,
     };
-    let compliance_commitment_out = new_note.commitment(world.tag).expect("canonical");
+    let compliance_commitment_out =
+        new_note.commitment(SCHEME, world.tag).expect("canonical");
 
     // This benchmark never ships a real `encryptedNotes` payload, but
     // `payload_commitment` still has to be derived from whatever payload would
     // ship, not the reverse, so an empty payload's commitment goes here.
-    let payload_commitment = Payload::default().commitment();
+    let payload_commitment = Payload::new(PROFILE.payload, vec![]).commitment(SCHEME);
 
     let public = gated_withdraw::Fields {
         nullifier,
-        token: Bytes32::from(tx.token),
+        token: tx.token,
         amount,
-        recipient: Bytes32::from(Fr::from(recipient)),
+        recipient: Bytes32::from(recipient),
         commitment_root,
         velocity_nullifier,
         compliance_commitment_out,
@@ -521,7 +544,10 @@ fn build_withdraw_witness() -> WithdrawWitness {
         min_accepted_generation: 1,
         payload_commitment,
     };
-    require_canonical(&public.ordered()).expect("canonical public inputs");
+    PROFILE
+        .public_inputs
+        .require_canonical(&public.ordered())
+        .expect("canonical public inputs");
 
     WithdrawWitness {
         public,
@@ -536,27 +562,30 @@ fn build_withdraw_witness() -> WithdrawWitness {
 fn build_withdraw_blocked_witness() -> BlockedWithdrawWitness {
     let world = new_world();
     let alice_sk = SpendingKey::random(&mut rand::rng());
-    let alice = alice_sk.derive_owner_pubkey();
+    let alice = alice_sk.derive_owner_pubkey(SCHEME);
 
     let spent_note = Note::new(world.token, 2_500, alice, &mut rand::rng());
     let spent_index = world
         .commitments
-        .insert(spent_note.commitment().expect("canonical"))
+        .insert(spent_note.commitment(SCHEME).expect("canonical"))
         .expect("insert");
     let commitment_root = world.commitments.root().expect("nonempty");
 
     let amount = 2_500u64;
     let recipient = Address::from([0x44; 20]);
-    let nullifier = spent_note.nullifier(&alice_sk).expect("canonical");
+    let nullifier = spent_note.nullifier(SCHEME, &alice_sk).expect("canonical");
 
     let public = ungated_withdraw::Fields {
         nullifier,
-        token: Bytes32::from(Fr::from(world.token)),
-        amount: Bytes32::from(Fr::from(amount)),
-        recipient: Bytes32::from(Fr::from(recipient)),
+        token: Bytes32::from(world.token),
+        amount: Bytes32::from(amount),
+        recipient: Bytes32::from(recipient),
         commitment_root,
     };
-    require_canonical(&public.ordered()).expect("canonical public inputs");
+    PROFILE
+        .public_inputs
+        .require_canonical(&public.ordered())
+        .expect("canonical public inputs");
 
     BlockedWithdrawWitness {
         public,

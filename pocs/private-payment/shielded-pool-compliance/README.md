@@ -27,7 +27,7 @@ Coverage and readability are separate properties. The policy runs on every gated
 - [Rust](https://www.rust-lang.org/tools/install) 1.90, edition 2024 (pinned in `rust-toolchain.toml`)
 - [Foundry](https://getfoundry.sh/) (`forge`, `anvil`)
 - [Nargo](https://noir-lang.org/docs/getting_started/noir_installation) 1.0.0
-- [Barretenberg](https://github.com/AztecProtocol/aztec-packages/tree/master/barretenberg) `bb` 6.0.0, only for `scripts/generate-verifiers.sh`. Proving links `libbarretenberg` in-process instead of spawning `bb`: the first `cargo build` downloads that static library from the Barretenberg GitHub releases (`BB_LIB_DIR` points it at a local build), and `BbProver::new` downloads the BN254 CRS prefix it needs into `~/.bb-crs`, the same cache `bb` keeps (`BB_CRS_PATH` overrides).
+- [Barretenberg](https://github.com/AztecProtocol/aztec-packages/tree/master/barretenberg) `bb` 6.0.0, only for `scripts/generate-verifiers.sh`. Proving links `libbarretenberg` in-process instead of spawning `bb`: the first `cargo build` downloads that static library from the Barretenberg GitHub releases (`BB_LIB_DIR` points it at a local build), and `BbProver::new` downloads the BN254 CRS prefix it needs into `~/.bb-crs`, the same cache `bb` keeps (`BB_CRS_PATH` overrides). The in-process prover (`adapters::bb_prover`) and the examples build with the `bb-prover` feature, on by default. A `--no-default-features` build leaves barretenberg out and downloads nothing; its tests run only on the mock prover (`VCCM_USE_MOCK_PROOFS=1`, `--features test-mocks`).
 
 ## Build
 
@@ -47,11 +47,11 @@ Regenerating the verifiers changes the verification keys, which invalidates
 ## Test
 
 ```bash
-(cd circuits && nargo test --workspace)      # 44 circuit tests
-forge test                                   # 138 contract tests
-cargo test --lib --features test-mocks       # 132 client unit tests
-cargo test --release --test tree_parity      # client trees against the deployed Solidity
-cargo test --release --tests                 # nine end-to-end scenarios
+(cd circuits && nargo test --workspace)            # circuit tests
+forge test                                         # contract tests
+cargo test --workspace --lib --features test-mocks # client unit tests
+cargo test --release --test tree_parity            # client trees against the deployed Solidity
+cargo test --release --tests                       # end-to-end scenarios
 ```
 
 Each scenario spawns its own `anvil` on a free port, deploys the stack into it
@@ -159,7 +159,7 @@ shielded-pool-compliance/
 │   ├── ports/                  chain, prover, merkle, registry, audit, clock
 │   ├── adapters/               alloy RPC, bb prover, rotortree, ECIES
 │   └── wallet/ authority/ auditor/      the three actors
-├── tests/                      tree parity plus nine end-to-end scenarios
+├── tests/                      tree parity plus the end-to-end scenarios
 └── examples/                   proving benchmark, wallet-to-circuit check
 ```
 

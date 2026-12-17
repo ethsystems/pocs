@@ -4,8 +4,6 @@
 //! needs exactly one producer and one consumer of it; `wallet` owns it because it is the
 //! side that encrypts, and `auditor` imports it to decrypt (`crate::wallet::types`).
 
-use ark_bn254::Fr;
-
 use crate::{
     domain::{
         compliance_note::{
@@ -25,6 +23,7 @@ use crate::{
         witness::PolicyState,
     },
     error::CryptoError,
+    hash::HashScheme,
     policy::reference::ReferencePolicy,
     ports::{
         merkle::LeafIndex,
@@ -53,8 +52,8 @@ pub struct WalletKeys {
 }
 
 impl WalletKeys {
-    pub fn owner_pubkey(&self) -> OwnerPubkey {
-        self.spending_key.derive_owner_pubkey()
+    pub fn owner_pubkey(&self, scheme: HashScheme) -> OwnerPubkey {
+        self.spending_key.derive_owner_pubkey(scheme)
     }
 }
 
@@ -145,7 +144,7 @@ fn bytes32_at(bytes: &[u8], offset: usize) -> Bytes32 {
     Bytes32::from(array)
 }
 
-/// The inverse of `Bytes32::from(Fr::from(address))`: rejects a value whose top 12
+/// The inverse of `Bytes32::from(address)`: rejects a value whose top 12
 /// bytes are nonzero, since a genuine `Address` never sets them.
 fn address_from_bytes32(bytes: Bytes32) -> Result<Address, CryptoError> {
     let raw = bytes.as_ref();
@@ -257,6 +256,7 @@ impl CompliancePlaintext {
     /// committed rather than a mismatched or tampered ciphertext.
     pub fn recompute_commitment(
         &self,
+        scheme: HashScheme,
         state_tag: Bytes32,
     ) -> Result<Bytes32, CryptoError> {
         let state_commitment = StateCommitment {
@@ -265,15 +265,15 @@ impl CompliancePlaintext {
             flags: self.flags,
             facts: self.facts,
         }
-        .hash::<ReferencePolicy>(state_tag, &self.state)?;
-        compliance_commitment(self.owner_pubkey, state_commitment, self.salt)
+        .hash::<ReferencePolicy>(scheme, state_tag, &self.state)?;
+        compliance_commitment(scheme, self.owner_pubkey, state_commitment, self.salt)
     }
 }
 
 /// The plaintext encrypted into a `0x01` value-note payload element: a full opening of
 /// one `Note`. Fixed-width, mirroring `CompliancePlaintext`'s style: `token(32)
 /// amount(8) owner_pubkey(32) salt(32)`, `token` encoded the same way every other
-/// field-typed public input is (`Bytes32::from(Fr::from(token))`).
+/// field-typed public input is (`Bytes32::from(token)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValueNotePlaintext {
     pub token: Address,
@@ -296,7 +296,7 @@ impl ValueNotePlaintext {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(VALUE_NOTE_ENCODED_LEN);
-        out.extend_from_slice(Bytes32::from(Fr::from(self.token)).as_ref());
+        out.extend_from_slice(Bytes32::from(self.token).as_ref());
         out.extend_from_slice(&self.amount.to_be_bytes());
         out.extend_from_slice(self.owner_pubkey.as_bytes32().as_ref());
         out.extend_from_slice(self.salt.as_ref());
@@ -329,8 +329,10 @@ mod tests {
     use super::*;
     use crate::domain::keys::SpendingKey;
 
+    const SCHEME: HashScheme = HashScheme::PoseidonBn254V1;
+
     fn sample_note() -> ComplianceNote<ReferencePolicy> {
-        let owner = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey();
+        let owner = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
         ComplianceNote::<ReferencePolicy> {
             owner_pubkey: owner,
             epoch: Epoch(42),
@@ -378,14 +380,14 @@ mod tests {
         let tag = Bytes32::from([9u8; 32]);
         let plaintext = CompliancePlaintext::from_note(&note);
         assert_eq!(
-            plaintext.recompute_commitment(tag).unwrap(),
-            note.commitment(tag).unwrap()
+            plaintext.recompute_commitment(SCHEME, tag).unwrap(),
+            note.commitment(SCHEME, tag).unwrap()
         );
     }
 
     #[test]
     fn value_note_plaintext_round_trips_through_encode_decode() {
-        let owner = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey();
+        let owner = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
         let note = Note::with_salt(
             Address::from([7u8; 20]),
             42_000,

@@ -39,8 +39,7 @@ use shielded_pool_compliance::{
         CryptoError,
     },
     policy::{
-        commit::state_tag,
-        reference::ReferencePolicy,
+        PolicyVersion,
         source_hash::policy_source_hash,
     },
     ports::{
@@ -78,6 +77,10 @@ use shielded_pool_compliance::{
         WalletKeys,
     },
 };
+
+const PROFILE: shielded_pool_compliance::profile::Profile =
+    shielded_pool_compliance::profile::Profile::ULTRAHONK_POSEIDON_V1;
+const SCHEME: shielded_pool_compliance::hash::HashScheme = PROFILE.hash;
 
 type CommitmentTree = RotorMerkleTree<32>;
 type AttestationTree = RotorMerkleTree<20>;
@@ -167,7 +170,7 @@ fn register(
         issued_at: 0,
         expires_at: u64::MAX,
     }
-    .hash()
+    .hash(SCHEME)
     .expect("canonical owner pubkey");
     let leaf_index: LeafIndex = attestations.insert(leaf).expect("attestation tree room");
     AttestationRecord {
@@ -206,23 +209,25 @@ async fn main() -> ExitCode {
     let home = std::env::var("HOME").expect("HOME");
     let commitments_dir = tempfile::tempdir().expect("tempdir");
     let attestations_dir = tempfile::tempdir().expect("tempdir");
-    let commitments = CommitmentTree::open(commitments_dir.path()).expect("open");
-    let attestations = AttestationTree::open(attestations_dir.path()).expect("open");
+    let commitments = CommitmentTree::open(SCHEME, commitments_dir.path()).expect("open");
+    let attestations =
+        AttestationTree::open(SCHEME, attestations_dir.path()).expect("open");
 
-    let mut revocations = RevocationTree::new();
+    let mut revocations = RevocationTree::new(SCHEME);
     let attester = Address::from([0xaa; 20]);
     revocations.add_attester(attester).expect("room");
 
     let alice_sk = SpendingKey::random(&mut rand::rng());
-    let alice = alice_sk.derive_owner_pubkey();
-    let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey();
+    let alice = alice_sk.derive_owner_pubkey(SCHEME);
+    let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
 
     let alice_rec = register(&attestations, &revocations, alice, attester);
     let bob_rec = register(&attestations, &revocations, bob, attester);
     let attestation_root = attestations.root().expect("nonempty");
 
-    let source_hash_fr = policy_source_hash(&root.join("circuits/lib/src/policy.nr"))
-        .expect("read policy.nr");
+    let source_hash =
+        policy_source_hash(SCHEME, &root.join(PolicyVersion::V1.source_path()))
+            .expect("read policy.nr");
 
     let chain = FakeChain {
         registry: RegistrySnapshot {
@@ -232,11 +237,13 @@ async fn main() -> ExitCode {
         },
         policy: PolicyPair {
             verifier: Address::from([0u8; 20]),
-            policy_source_hash: Bytes32::from(source_hash_fr),
+            policy_source_hash: source_hash,
         },
     };
     let clock = FixedClock(EPOCH.0 * shielded_pool_compliance::EPOCH_SECONDS);
-    let audit = FakeAudit(AuditViewingKey::random(&mut rand::rng()).public_key());
+    let audit = FakeAudit(
+        AuditViewingKey::random(PROFILE.audit_cipher, &mut rand::rng()).public_key(),
+    );
     let sources = FakeAttestations(vec![(alice, alice_rec), (bob, bob_rec)]);
 
     let mut wallet = Wallet::new(
@@ -244,9 +251,13 @@ async fn main() -> ExitCode {
         attestations,
         WalletKeys {
             spending_key: alice_sk,
-            compliance_viewing_key: ComplianceViewingKey::random(&mut rand::rng()),
-            viewing_key: ViewingKey::random(&mut rand::rng()),
+            compliance_viewing_key: ComplianceViewingKey::random(
+                PROFILE.note_cipher,
+                &mut rand::rng(),
+            ),
+            viewing_key: ViewingKey::random(PROFILE.note_cipher, &mut rand::rng()),
         },
+        PROFILE,
     );
 
     let prover = match BbProver::new(
@@ -321,12 +332,20 @@ async fn main() -> ExitCode {
                     TransferOutput {
                         owner: bob,
                         amount: 400,
-                        viewing_pubkey: ViewingKey::random(&mut rand::rng()).public_key(),
+                        viewing_pubkey: ViewingKey::random(
+                            PROFILE.note_cipher,
+                            &mut rand::rng(),
+                        )
+                        .public_key(),
                     },
                     TransferOutput {
                         owner: alice,
                         amount: 9_600,
-                        viewing_pubkey: ViewingKey::random(&mut rand::rng()).public_key(),
+                        viewing_pubkey: ViewingKey::random(
+                            PROFILE.note_cipher,
+                            &mut rand::rng(),
+                        )
+                        .public_key(),
                     },
                 ],
             },
@@ -345,7 +364,6 @@ async fn main() -> ExitCode {
         }
     }
 
-    let _ = state_tag::<ReferencePolicy>(source_hash_fr);
     if ok {
         println!("wallet-built witnesses satisfy the real circuits");
         ExitCode::SUCCESS

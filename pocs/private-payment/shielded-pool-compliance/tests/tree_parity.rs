@@ -27,6 +27,7 @@ use shielded_pool_compliance::{
         commitment_tree::RotorMerkleTree,
         revocation_tree::RevocationTree,
     },
+    hash::HashScheme,
     ports::merkle::{
         MerkleStore,
         Side,
@@ -36,6 +37,9 @@ use shielded_pool_compliance::{
         Bytes32,
     },
 };
+
+/// The scheme the deployed Solidity trees hash with.
+const SCHEME: HashScheme = HashScheme::PoseidonBn254V1;
 
 thread_local! {
     static P2: RefCell<Poseidon<Fr>> =
@@ -138,7 +142,7 @@ fn commitment_tree_root_agrees_across_rust_reference_and_solidity() {
     let stdout = forge_script("CommitmentTreeParity", &[("PARITY_LEAVES", csv)]);
 
     let dir = tempfile::tempdir().expect("create tmp dir");
-    let tree = RotorMerkleTree::<32>::open(dir.path()).expect("open tree");
+    let tree = RotorMerkleTree::<32>::open(SCHEME, dir.path()).expect("open tree");
 
     for n in 1..=LEAF_COUNT {
         tree.insert(Bytes32::from(leaves[n - 1])).expect("insert");
@@ -182,7 +186,7 @@ fn op_word(kind: u8, attester: Address, revoked_at_epoch: u64) -> String {
 /// against the Solidity root rather than the Rust one.
 #[track_caller]
 fn assert_revocation_parity(label: &str, ops: &[Op], subject: Address) {
-    let mut tree = RevocationTree::new();
+    let mut tree = RevocationTree::new(SCHEME);
     let mut words = Vec::with_capacity(ops.len());
     for op in ops {
         match *op {

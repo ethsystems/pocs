@@ -91,6 +91,7 @@ use crate::{
     scenario::{
         AUDIT_KEY,
         MUSDC,
+        PROFILE,
         SHIELDED,
         Scenario,
         ShieldedPersona,
@@ -1171,7 +1172,9 @@ impl Run {
                 let value = ValueNotePlaintext::decode(&bytes)
                     .expect("value note plaintext")
                     .into_note();
-                let nullifier = value.nullifier(&spending_key).expect("nullifier");
+                let nullifier = value
+                    .nullifier(PROFILE.hash, &spending_key)
+                    .expect("nullifier");
                 if !self
                     .chain
                     .spent
@@ -1257,10 +1260,10 @@ impl Run {
         if let Some(persona) = self.shielded_of(OwnerPubkey::from_bytes32(word)) {
             return persona.id.into();
         }
-        if word == Bytes32::from(*NO_COUNTERPARTY) {
+        if word == *NO_COUNTERPARTY {
             return "no counterparty".into();
         }
-        if word == Bytes32::from(*NO_EXIT) {
+        if word == *NO_EXIT {
             return "no exit".into();
         }
         let raw = word.as_ref();
@@ -1318,7 +1321,7 @@ pub fn open(
     if &*domain.tag != DOMAIN_TAG {
         return None;
     }
-    ViewingKey::from_bytes(&key.secret)
+    ViewingKey::from_bytes(PROFILE.note_cipher, &key.secret)
         .ok()?
         .decrypt(&sealed.ciphertext, &sealed.aad)
         .ok()
@@ -1786,7 +1789,7 @@ pub(crate) fn header(
                 ..field(name, offset, FieldType::Bytes32)
             }
         };
-    let no_counterparty = Bytes32::from(*NO_COUNTERPARTY);
+    let no_counterparty = *NO_COUNTERPARTY;
 
     Header {
         schema: trace_recorder::SCHEMA_VERSION,
@@ -1920,7 +1923,7 @@ pub(crate) fn header(
                         ),
                         field("amount_out_0", 160, FieldType::U64),
                         field("amount_out_1", 168, FieldType::U64),
-                        sentinel("exit", 176, Bytes32::from(*NO_EXIT), "no exit"),
+                        sentinel("exit", 176, *NO_EXIT, "no exit"),
                     ],
                 },
             },

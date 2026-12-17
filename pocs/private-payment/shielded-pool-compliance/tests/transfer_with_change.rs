@@ -23,8 +23,12 @@ async fn transfer_with_change_sits_at_seq_one_and_inserts_three_leaves() {
 
     // seq 1, not 2: the deposit committed its note at seq 1 and this transaction
     // consumes it, so it carries the same seq.
-    let vn =
-        VelocityNullifier::derive(&ALICE.spending_key(), Epoch(base_epoch()), Seq(1));
+    let vn = VelocityNullifier::derive(
+        SCHEME,
+        &ALICE.spending_key(),
+        Epoch(base_epoch()),
+        Seq(1),
+    );
     assert!(nullifier_spent(&stage.harness, &stage.deployment, vn.0).await);
     assert_eq!(
         commitment_count(&stage.harness, &stage.deployment).await,

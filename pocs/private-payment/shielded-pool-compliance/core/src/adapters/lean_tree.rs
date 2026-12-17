@@ -1,6 +1,6 @@
 //! The in-memory `MerkleStore`, over `rotortree::LeanIMT`, which builds for wasm32. It
 //! holds its leaves too, so a wallet that holds it can be cloned. Also home of the
-//! `Poseidon1` node hash every tree in this PoC uses, persistent or not.
+//! `HashScheme` node hash every tree in this PoC uses, persistent or not.
 
 use std::sync::Mutex;
 
@@ -15,6 +15,7 @@ use rotortree::{
 
 use crate::{
     error::MerkleError,
+    hash::HashScheme,
     ports::merkle::{
         LeafIndex,
         MerklePath,
@@ -22,50 +23,50 @@ use crate::{
         PathStep,
         Side,
     },
-    poseidon::{
-        fr_from_be_bytes,
-        fr_to_be_bytes,
-        poseidon2,
-    },
     types::Bytes32,
 };
 
-/// A `LeanIMT` node hash: `Poseidon1(left, right)`, matching zk-kit's canonical
+/// A `LeanIMT` node hash, `HashScheme::hash_node(left, right)`. Under
+/// `PoseidonBn254V1` this is `Poseidon1(left, right)`, matching zk-kit's canonical
 /// two-child node hash bit for bit.
 #[derive(Clone)]
-pub struct Poseidon1Hasher;
+pub struct NodeHasher(pub HashScheme);
 
-/// Buffers bytes and finalizes by folding 32-byte chunks with `poseidon2`, so the
+/// Buffers bytes and finalizes by folding 32-byte chunks with `hash_node`, so the
 /// streaming path stays consistent with `hash_children` for any caller that reaches it
 /// through `Hasher::new_state`/`HashState::update` instead of the overridden
 /// `hash_children` below. `hash_children` is what `RotorTree`/`TreeSnapshot` actually
 /// call for this `N = 2` tree, so this path is exercised only by direct tests of
-/// `Poseidon1State` itself.
-pub struct Poseidon1State {
+/// `NodeHashState` itself.
+pub struct NodeHashState {
+    scheme: HashScheme,
     buf: Vec<u8>,
 }
 
-impl HashState for Poseidon1State {
+impl HashState for NodeHashState {
     fn update(&mut self, data: &[u8]) {
         self.buf.extend_from_slice(data);
     }
 
     fn finalize(self) -> RotorHash {
-        let mut acc = ark_bn254::Fr::from(0u64);
+        let mut acc = Bytes32::from([0u8; 32]);
         for chunk in self.buf.chunks(32) {
             let mut padded = [0u8; 32];
             padded[32 - chunk.len()..].copy_from_slice(chunk);
-            acc = poseidon2(acc, fr_from_be_bytes(&padded));
+            acc = self.scheme.hash_node(acc, Bytes32::from(padded));
         }
-        fr_to_be_bytes(&acc)
+        acc.into()
     }
 }
 
-impl Hasher for Poseidon1Hasher {
-    type State = Poseidon1State;
+impl Hasher for NodeHasher {
+    type State = NodeHashState;
 
     fn new_state(&self) -> Self::State {
-        Poseidon1State { buf: Vec::new() }
+        NodeHashState {
+            scheme: self.0,
+            buf: Vec::new(),
+        }
     }
 
     fn hash_children(&self, children: &[RotorHash]) -> RotorHash {
@@ -75,16 +76,10 @@ impl Hasher for Poseidon1Hasher {
         let [l, r] = children else {
             panic!("binary LeanIMT hashes exactly two children")
         };
-        let l = fr_from_be_bytes(l);
-        let r = fr_from_be_bytes(r);
-        fr_to_be_bytes(&poseidon2(l, r))
+        self.0
+            .hash_node(Bytes32::from(*l), Bytes32::from(*r))
+            .into()
     }
-}
-
-pub fn bytes32_to_hash(value: Bytes32) -> RotorHash {
-    let mut bytes = [0u8; 32];
-    bytes.copy_from_slice(value.as_ref());
-    bytes
 }
 
 /// Drops levels the tree promoted (`sibling_count == 0`) and reads the direction bit
@@ -112,7 +107,8 @@ pub fn flatten_proof<const N: usize, const D: usize>(
 /// rotortree keeps a tail chunk per level inline, which a few depth-32 trees held by
 /// value would push past the 1 MiB wasm stack.
 pub struct LeanTree<const D: usize> {
-    tree: Mutex<Box<LeanIMT<Poseidon1Hasher, 2, D>>>,
+    scheme: HashScheme,
+    tree: Mutex<Box<LeanIMT<NodeHasher, 2, D>>>,
     leaves: Mutex<Vec<RotorHash>>,
 }
 
@@ -120,23 +116,19 @@ pub type CommitmentTree = LeanTree<{ crate::MAX_COMMITMENT_TREE_DEPTH as usize }
 pub type AttestationTree = LeanTree<{ crate::MAX_ATTESTATION_TREE_DEPTH as usize }>;
 
 impl<const D: usize> LeanTree<D> {
-    pub fn new() -> Self {
+    /// An empty tree hashing nodes with `scheme`.
+    pub fn new(scheme: HashScheme) -> Self {
         Self {
-            tree: Mutex::new(Box::new(LeanIMT::new(Poseidon1Hasher))),
+            scheme,
+            tree: Mutex::new(Box::new(LeanIMT::new(NodeHasher(scheme)))),
             leaves: Mutex::new(Vec::new()),
         }
     }
 }
 
-impl<const D: usize> Default for LeanTree<D> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<const D: usize> Clone for LeanTree<D> {
     fn clone(&self) -> Self {
-        let tree = Self::new();
+        let tree = Self::new(self.scheme);
         for leaf in self.leaves.lock().expect("tree lock").iter() {
             tree.insert(Bytes32::from(*leaf))
                 .expect("a leaf the tree took once");
@@ -167,12 +159,9 @@ impl<const D: usize> MerkleStore for LeanTree<D> {
     fn insert(&self, leaf: Bytes32) -> Result<LeafIndex, MerkleError> {
         let mut tree = self.tree.lock().expect("tree lock");
         let index = tree.size();
-        tree.insert(bytes32_to_hash(leaf))
+        tree.insert(leaf.into())
             .map_err(|e| MerkleError::Storage(Box::new(e)))?;
-        self.leaves
-            .lock()
-            .expect("tree lock")
-            .push(bytes32_to_hash(leaf));
+        self.leaves.lock().expect("tree lock").push(leaf.into());
         Ok(LeafIndex(index))
     }
 }
@@ -197,8 +186,10 @@ mod tests {
     use super::*;
     use crate::poseidon::poseidon2 as fr_poseidon2;
 
+    const SCHEME: HashScheme = HashScheme::PoseidonBn254V1;
+
     fn temp_tree<const D: usize>() -> ((), LeanTree<D>) {
-        ((), LeanTree::new())
+        ((), LeanTree::new(SCHEME))
     }
 
     fn leaf(n: u8) -> Bytes32 {
@@ -271,7 +262,7 @@ mod tests {
         let snapshot = tree.tree.lock().unwrap().snapshot();
         for i in 0..leaves.len() as u64 {
             let proof = snapshot.generate_proof(i).expect("generate proof");
-            assert!(proof.verify(&Poseidon1Hasher).expect("verify runs"));
+            assert!(proof.verify(&NodeHasher(SCHEME)).expect("verify runs"));
         }
     }
 

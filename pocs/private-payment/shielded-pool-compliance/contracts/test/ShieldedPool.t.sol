@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 import {Test} from "forge-std/src/Test.sol";
 import {ShieldedPool} from "../src/ShieldedPool.sol";
 import {PublicInputs} from "../src/PublicInputs.sol";
+import {ProofSystem, DeploymentProfile} from "../src/DeploymentProfile.sol";
 import {AttestationRegistry} from "../src/AttestationRegistry.sol";
 import {MockERC20} from "../src/mocks/MockERC20.sol";
 import {MockCompositeVerifier} from "../src/mocks/MockCompositeVerifier.sol";
@@ -158,6 +159,13 @@ contract ShieldedPoolTest is Test {
     }
 
     // ========== Deposit ==========
+
+    function testPoolExposesItsProfileCodes() public view {
+        assertEq(uint8(pool.PROOF_SYSTEM()), uint8(ProofSystem.UltraHonkV1));
+        assertEq(uint8(pool.PROOF_SYSTEM()), 1);
+        assertEq(uint8(pool.DEPLOYMENT_PROFILE()), uint8(DeploymentProfile.UltraHonkPoseidonV1));
+        assertEq(uint8(pool.DEPLOYMENT_PROFILE()), 1);
+    }
 
     function testDepositHappyPath() public {
         uint256 balanceBefore = token.balanceOf(address(pool));

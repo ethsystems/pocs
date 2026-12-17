@@ -100,6 +100,7 @@ use crate::{
     scenario::{
         BASE_EPOCH,
         Move,
+        PROFILE,
         SCENARIOS,
         SHIELDED,
         Scenario,
@@ -516,9 +517,9 @@ impl Run {
             upgrade: None,
             chain: Ledger {
                 epoch: Epoch(BASE_EPOCH),
-                attestations: AttestationTree::new(),
+                attestations: AttestationTree::new(PROFILE.hash),
                 attested: Vec::new(),
-                revocations: RevocationTree::new(),
+                revocations: RevocationTree::new(PROFILE.hash),
                 roots: Vec::new(),
                 spent: BTreeSet::new(),
             },
@@ -526,13 +527,14 @@ impl Run {
                 .iter()
                 .map(|persona| {
                     Wallet::new(
-                        CommitmentTree::new(),
-                        AttestationTree::new(),
+                        CommitmentTree::new(PROFILE.hash),
+                        AttestationTree::new(PROFILE.hash),
                         WalletKeys {
                             spending_key: persona.spending_key(),
                             compliance_viewing_key: persona.compliance_viewing_key(),
                             viewing_key: persona.viewing_key(),
                         },
+                        PROFILE,
                     )
                 })
                 .collect(),
@@ -872,7 +874,7 @@ impl Run {
         for log in logs {
             let mut chained = |payload: &Bytes, commitment: B256| {
                 self.elements.extend(
-                    Payload::decode(payload)
+                    Payload::decode(PROFILE.payload, payload)
                         .expect("the pool emits a well-formed payload")
                         .elements()
                         .iter()
@@ -1083,7 +1085,7 @@ impl Run {
         let key = SHIELDED[owner].spending_key();
         self.held.iter().filter(move |held| {
             held.owner == owner
-                && !held.note.nullifier(&key).is_ok_and(|n| {
+                && !held.note.nullifier(PROFILE.hash, &key).is_ok_and(|n| {
                     self.chain.spent.contains(&B256::from_slice(n.as_ref()))
                 })
         })
@@ -1127,7 +1129,7 @@ impl Run {
         &self,
         subject: &ShieldedPersona,
     ) -> Result<crate::auditor::ChainReconstruction, MoveError> {
-        Ok(Auditor::new(audit_key()).reconstruct_chain(
+        Ok(Auditor::new(audit_key(), PROFILE).reconstruct_chain(
             state_tag_of(self.policy),
             COMMITTEE_VERSION,
             &self.elements,
@@ -1250,14 +1252,12 @@ fn initial_policy_source_hash() -> Bytes32 {
     let (source_hash, _) =
         tag_file::parse(include_str!("../../circuits/lib/src/policy_tag.nr"))
             .expect("policy_tag.nr carries the policy source hash");
-    Bytes32::from(source_hash)
+    source_hash
 }
 
 fn state_tag_of(policy: PolicyPair) -> Bytes32 {
-    Bytes32::from(state_tag::<ReferencePolicy>(
-        ark_bn254::Fr::try_from(policy.policy_source_hash)
-            .expect("a canonical policy source hash"),
-    ))
+    state_tag::<ReferencePolicy>(PROFILE.hash, policy.policy_source_hash)
+        .expect("a canonical policy source hash")
 }
 
 fn shielded(id: &str) -> Result<usize, MoveError> {

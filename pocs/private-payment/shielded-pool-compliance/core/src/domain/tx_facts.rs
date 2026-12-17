@@ -2,14 +2,14 @@
 //! `Policy` methods operate on (re-exported at `policy::TxFacts`) and the per-operation
 //! constructors that build one from note and chain data.
 
-use ark_bn254::Fr;
-
 use crate::{
     NO_COUNTERPARTY,
     NO_EXIT,
     error::CryptoError,
+    hash::HashScheme,
     types::{
         Address,
+        Bytes32,
         Epoch,
         Seq,
     },
@@ -18,17 +18,18 @@ use crate::{
 use super::keys::OwnerPubkey;
 
 /// What the pool proves about one gated transaction. SPEC "TxFacts construction":
-/// every field MUST be bound to a constrained value, never a free witness.
+/// every field MUST be bound to a constrained value, never a free witness. The
+/// identity fields are hash-scheme words, checked by the constructors below.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TxFacts {
     pub epoch: u64,
     pub seq: u64,
-    pub token: Fr,
-    pub subject: Fr,
-    pub counterparty: [Fr; 2],
+    pub token: Bytes32,
+    pub subject: Bytes32,
+    pub counterparty: [Bytes32; 2],
     pub value_in: u64,
     pub value_out: u64,
-    pub exit: Fr,
+    pub exit: Bytes32,
 }
 
 /// Saturating, not trapping: mirrors `circuits/lib/src/tx_facts.nr::sat_add`, so a
@@ -47,6 +48,7 @@ pub const fn sat_add(a: u64, b: u64) -> u64 {
 /// SPEC "TxFacts construction", deposit row: `value_in` is the operation's `amount`,
 /// `value_out` is 0, both counterparty slots are `NO_COUNTERPARTY`, `exit` is `NO_EXIT`.
 pub fn deposit(
+    scheme: HashScheme,
     epoch: Epoch,
     seq: Seq,
     token: Address,
@@ -56,8 +58,8 @@ pub fn deposit(
     Ok(TxFacts {
         epoch: epoch.0,
         seq: seq.0,
-        token: Fr::from(token),
-        subject: subject.field()?,
+        token: Bytes32::from(token),
+        subject: scheme.check_word(subject.as_bytes32())?,
         counterparty: [*NO_COUNTERPARTY, *NO_COUNTERPARTY],
         value_in: amount,
         value_out: 0,
@@ -69,6 +71,7 @@ pub fn deposit(
 /// (even a change output equal to `subject`), and `value_out` sums only the outputs
 /// whose owner differs from `subject`, saturating per `sat_add`.
 pub fn transfer(
+    scheme: HashScheme,
     epoch: Epoch,
     seq: Seq,
     token: Address,
@@ -76,22 +79,25 @@ pub fn transfer(
     owner_out: [OwnerPubkey; 2],
     amount_out: [u64; 2],
 ) -> Result<TxFacts, CryptoError> {
-    let subject_fr = subject.field()?;
-    let counterparty = [owner_out[0].field()?, owner_out[1].field()?];
+    let subject_word = scheme.check_word(subject.as_bytes32())?;
+    let counterparty = [
+        scheme.check_word(owner_out[0].as_bytes32())?,
+        scheme.check_word(owner_out[1].as_bytes32())?,
+    ];
 
     let mut value_out = 0u64;
-    if counterparty[0] != subject_fr {
+    if counterparty[0] != subject_word {
         value_out = sat_add(value_out, amount_out[0]);
     }
-    if counterparty[1] != subject_fr {
+    if counterparty[1] != subject_word {
         value_out = sat_add(value_out, amount_out[1]);
     }
 
     Ok(TxFacts {
         epoch: epoch.0,
         seq: seq.0,
-        token: Fr::from(token),
-        subject: subject_fr,
+        token: Bytes32::from(token),
+        subject: subject_word,
         counterparty,
         value_in: 0,
         value_out,
@@ -103,6 +109,7 @@ pub fn transfer(
 /// `amount`, `exit` is the `recipient` public input, both counterparty slots are
 /// `NO_COUNTERPARTY`.
 pub fn gated_withdraw(
+    scheme: HashScheme,
     epoch: Epoch,
     seq: Seq,
     token: Address,
@@ -113,12 +120,12 @@ pub fn gated_withdraw(
     Ok(TxFacts {
         epoch: epoch.0,
         seq: seq.0,
-        token: Fr::from(token),
-        subject: subject.field()?,
+        token: Bytes32::from(token),
+        subject: scheme.check_word(subject.as_bytes32())?,
         counterparty: [*NO_COUNTERPARTY, *NO_COUNTERPARTY],
         value_in: 0,
         value_out: amount,
-        exit: Fr::from(recipient),
+        exit: Bytes32::from(recipient),
     })
 }
 
@@ -126,6 +133,8 @@ pub fn gated_withdraw(
 mod tests {
     use super::*;
     use crate::domain::keys::SpendingKey;
+
+    const SCHEME: HashScheme = HashScheme::PoseidonBn254V1;
 
     fn pubkey(seed: u64) -> OwnerPubkey {
         // Deterministic pubkeys for assertions below: derive from a fixed spending key.
@@ -135,7 +144,7 @@ mod tests {
             bytes
         })
         .expect("small seed values are canonical");
-        sk.derive_owner_pubkey()
+        sk.derive_owner_pubkey(SCHEME)
     }
 
     #[test]
@@ -151,8 +160,15 @@ mod tests {
     #[test]
     fn deposit_sets_value_in_and_no_counterparty() {
         let subject = pubkey(1);
-        let tx = deposit(Epoch(10), Seq(0), Address::from([0x11; 20]), subject, 500)
-            .expect("canonical inputs");
+        let tx = deposit(
+            SCHEME,
+            Epoch(10),
+            Seq(0),
+            Address::from([0x11; 20]),
+            subject,
+            500,
+        )
+        .expect("canonical inputs");
         assert_eq!(tx.value_in, 500);
         assert_eq!(tx.value_out, 0);
         assert_eq!(tx.counterparty, [*NO_COUNTERPARTY, *NO_COUNTERPARTY]);
@@ -164,6 +180,7 @@ mod tests {
         let subject = pubkey(2);
         let recipient = pubkey(3);
         let tx = transfer(
+            SCHEME,
             Epoch(10),
             Seq(1),
             Address::from([0x11; 20]),
@@ -181,6 +198,7 @@ mod tests {
         let subject = pubkey(4);
         let recipient = pubkey(5);
         let tx = transfer(
+            SCHEME,
             Epoch(10),
             Seq(1),
             Address::from([0x11; 20]),
@@ -197,6 +215,7 @@ mod tests {
         let subject = pubkey(6);
         let recipient = Address::from([0x22; 20]);
         let tx = gated_withdraw(
+            SCHEME,
             Epoch(10),
             Seq(2),
             Address::from([0x11; 20]),
@@ -207,6 +226,6 @@ mod tests {
         .expect("canonical inputs");
         assert_eq!(tx.value_out, 900);
         assert_eq!(tx.value_in, 0);
-        assert_eq!(tx.exit, Fr::from(recipient));
+        assert_eq!(tx.exit, Bytes32::from(recipient));
     }
 }

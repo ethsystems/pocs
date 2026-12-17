@@ -4,8 +4,6 @@
 
 use std::collections::BTreeSet;
 
-use ark_bn254::Fr;
-
 use crate::{
     domain::{
         keys::{
@@ -22,6 +20,7 @@ use crate::{
         TxFacts,
         reference::ReferencePolicy,
     },
+    profile::Profile,
     types::{
         Bytes32,
         Epoch,
@@ -39,11 +38,12 @@ use super::{
 
 pub struct Auditor {
     audit_key: AuditViewingKey,
+    profile: Profile,
 }
 
 impl Auditor {
-    pub fn new(audit_key: AuditViewingKey) -> Self {
-        Self { audit_key }
+    pub fn new(audit_key: AuditViewingKey, profile: Profile) -> Self {
+        Self { audit_key, profile }
     }
 
     /// Decrypts one `0x03` element into its opening and the `committeeVersion` it
@@ -127,7 +127,8 @@ impl Auditor {
             if plaintext.owner_pubkey != subject || plaintext.epoch != epoch {
                 continue;
             }
-            let commitment = plaintext.recompute_commitment(state_tag)?;
+            let commitment =
+                plaintext.recompute_commitment(self.profile.hash, state_tag)?;
             txs.push(AuditedTx {
                 seq: plaintext.seq,
                 counterparty: plaintext.facts.counterparty,
@@ -159,15 +160,16 @@ impl Auditor {
             let value_out = total
                 .checked_sub(prev_total)
                 .ok_or(Error::FlagMismatch { seq: tx.seq.0 })?;
+            let zero = Bytes32::from(0u64);
             let facts = TxFacts {
                 epoch: epoch.0,
                 seq: tx.seq.0,
-                token: Fr::from(0u64),
-                subject: Fr::from(0u64),
-                counterparty: [Fr::from(0u64); 2],
+                token: zero,
+                subject: zero,
+                counterparty: [zero; 2],
                 value_in: 0,
                 value_out,
-                exit: Fr::from(0u64),
+                exit: zero,
             };
             let expected_flags =
                 ReferencePolicy::evaluate(&facts, [prev_total], tx.state)
@@ -192,8 +194,6 @@ mod tests {
         collections::HashMap,
         future::Future,
     };
-
-    use ark_bn254::Fr;
 
     use super::*;
     use crate::{
@@ -250,6 +250,10 @@ mod tests {
             WalletKeys,
         },
     };
+
+    const PROFILE: crate::profile::Profile =
+        crate::profile::Profile::ULTRAHONK_POSEIDON_V1;
+    const SCHEME: crate::hash::HashScheme = PROFILE.hash;
 
     type TestTree = LeanTree<20>;
 
@@ -353,7 +357,7 @@ mod tests {
             issued_at,
             expires_at,
         }
-        .hash()
+        .hash(SCHEME)
         .expect("canonical owner pubkey");
         let leaf_index = attestations.insert(leaf).expect("insert attestation leaf");
         AttestationRecord {
@@ -375,11 +379,11 @@ mod tests {
 
     #[tokio::test]
     async fn reconstructs_a_subjects_chain_from_committee_ciphertexts_alone() {
-        let commitments = TestTree::new();
-        let attestations = TestTree::new();
+        let commitments = TestTree::new(SCHEME);
+        let attestations = TestTree::new(SCHEME);
         let alice_sk = SpendingKey::random(&mut rand::rng());
-        let alice = alice_sk.derive_owner_pubkey();
-        let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey();
+        let alice = alice_sk.derive_owner_pubkey(SCHEME);
+        let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
         let attester = Address::from([0xaa; 20]);
 
         let alice_record = register_attestation(&attestations, alice, attester);
@@ -405,7 +409,8 @@ mod tests {
             },
         };
         let clock = FixedClock(200 * crate::EPOCH_SECONDS);
-        let audit_secret = AuditViewingKey::random(&mut rand::rng());
+        let audit_secret =
+            AuditViewingKey::random(PROFILE.audit_cipher, &mut rand::rng());
         let committee_version = 3;
         let audit = FakeAuditEncryptor {
             pubkey: audit_secret.public_key(),
@@ -418,14 +423,18 @@ mod tests {
             attestations,
             WalletKeys {
                 spending_key: alice_sk,
-                compliance_viewing_key: ComplianceViewingKey::random(&mut rand::rng()),
-                viewing_key: ViewingKey::random(&mut rand::rng()),
+                compliance_viewing_key: ComplianceViewingKey::random(
+                    PROFILE.note_cipher,
+                    &mut rand::rng(),
+                ),
+                viewing_key: ViewingKey::random(PROFILE.note_cipher, &mut rand::rng()),
             },
+            PROFILE,
         );
 
         let note = Note::new(token, 10_000, alice, &mut rand::rng());
         let leaf_index = wallet
-            .observe_commitment(note.commitment().unwrap())
+            .observe_commitment(note.commitment(SCHEME).unwrap())
             .unwrap();
         let mut current = OwnedNote { note, leaf_index };
 
@@ -445,12 +454,20 @@ mod tests {
                     TransferOutput {
                         owner: bob,
                         amount,
-                        viewing_pubkey: ViewingKey::random(&mut rand::rng()).public_key(),
+                        viewing_pubkey: ViewingKey::random(
+                            PROFILE.note_cipher,
+                            &mut rand::rng(),
+                        )
+                        .public_key(),
                     },
                     TransferOutput {
                         owner: alice,
                         amount: remainder,
-                        viewing_pubkey: ViewingKey::random(&mut rand::rng()).public_key(),
+                        viewing_pubkey: ViewingKey::random(
+                            PROFILE.note_cipher,
+                            &mut rand::rng(),
+                        )
+                        .public_key(),
                     },
                 ],
             };
@@ -472,10 +489,8 @@ mod tests {
             };
         }
 
-        let auditor = Auditor::new(audit_secret);
-        let tag = Bytes32::from(state_tag::<ReferencePolicy>(
-            Fr::try_from(policy_source_hash).unwrap(),
-        ));
+        let auditor = Auditor::new(audit_secret, PROFILE);
+        let tag = state_tag::<ReferencePolicy>(SCHEME, policy_source_hash).unwrap();
 
         // No chain exists in this unit test, so the anchor set is built the same way
         // the elements themselves decrypt: every current-version committee element's
@@ -485,7 +500,7 @@ mod tests {
             if let Ok((plaintext, version)) = auditor.decrypt_committee_element(element)
                 && version == committee_version
             {
-                anchors.insert(plaintext.recompute_commitment(tag).unwrap());
+                anchors.insert(plaintext.recompute_commitment(SCHEME, tag).unwrap());
             }
         }
 
@@ -518,8 +533,9 @@ mod tests {
 
     #[test]
     fn decrypt_committee_element_rejects_the_wrong_kind() {
-        let audit_secret = AuditViewingKey::random(&mut rand::rng());
-        let auditor = Auditor::new(audit_secret);
+        let audit_secret =
+            AuditViewingKey::random(PROFILE.audit_cipher, &mut rand::rng());
+        let auditor = Auditor::new(audit_secret, PROFILE);
         let element = PayloadElement {
             kind: PayloadKind::ValueNote,
             ciphertext: vec![0u8; 4],
@@ -536,11 +552,12 @@ mod tests {
     /// binding means it still fails to decrypt, and that failure must be a hard error.
     #[test]
     fn reconstruct_chain_errors_on_a_relabeled_committee_version_matching_current() {
-        let audit_secret = AuditViewingKey::random(&mut rand::rng());
+        let audit_secret =
+            AuditViewingKey::random(PROFILE.audit_cipher, &mut rand::rng());
         let audit_pubkey = audit_secret.public_key();
-        let auditor = Auditor::new(audit_secret);
+        let auditor = Auditor::new(audit_secret, PROFILE);
 
-        let subject = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey();
+        let subject = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
         let epoch = Epoch(1);
         let plaintext = CompliancePlaintext {
             owner_pubkey: subject,
@@ -596,11 +613,11 @@ mod tests {
     }
 
     async fn build_two_transfer_chain() -> TestChain {
-        let commitments = TestTree::new();
-        let attestations = TestTree::new();
+        let commitments = TestTree::new(SCHEME);
+        let attestations = TestTree::new(SCHEME);
         let alice_sk = SpendingKey::random(&mut rand::rng());
-        let alice = alice_sk.derive_owner_pubkey();
-        let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey();
+        let alice = alice_sk.derive_owner_pubkey(SCHEME);
+        let bob = SpendingKey::random(&mut rand::rng()).derive_owner_pubkey(SCHEME);
         let attester = Address::from([0xaa; 20]);
 
         let alice_record = register_attestation(&attestations, alice, attester);
@@ -626,7 +643,8 @@ mod tests {
             },
         };
         let clock = FixedClock(200 * crate::EPOCH_SECONDS);
-        let audit_secret = AuditViewingKey::random(&mut rand::rng());
+        let audit_secret =
+            AuditViewingKey::random(PROFILE.audit_cipher, &mut rand::rng());
         let audit_pubkey = audit_secret.public_key();
         let committee_version = 3;
         let audit = FakeAuditEncryptor {
@@ -640,14 +658,18 @@ mod tests {
             attestations,
             WalletKeys {
                 spending_key: alice_sk,
-                compliance_viewing_key: ComplianceViewingKey::random(&mut rand::rng()),
-                viewing_key: ViewingKey::random(&mut rand::rng()),
+                compliance_viewing_key: ComplianceViewingKey::random(
+                    PROFILE.note_cipher,
+                    &mut rand::rng(),
+                ),
+                viewing_key: ViewingKey::random(PROFILE.note_cipher, &mut rand::rng()),
             },
+            PROFILE,
         );
 
         let note = Note::new(token, 10_000, alice, &mut rand::rng());
         let leaf_index = wallet
-            .observe_commitment(note.commitment().unwrap())
+            .observe_commitment(note.commitment(SCHEME).unwrap())
             .unwrap();
         let mut current = OwnedNote { note, leaf_index };
 
@@ -667,12 +689,20 @@ mod tests {
                     TransferOutput {
                         owner: bob,
                         amount,
-                        viewing_pubkey: ViewingKey::random(&mut rand::rng()).public_key(),
+                        viewing_pubkey: ViewingKey::random(
+                            PROFILE.note_cipher,
+                            &mut rand::rng(),
+                        )
+                        .public_key(),
                     },
                     TransferOutput {
                         owner: alice,
                         amount: remainder,
-                        viewing_pubkey: ViewingKey::random(&mut rand::rng()).public_key(),
+                        viewing_pubkey: ViewingKey::random(
+                            PROFILE.note_cipher,
+                            &mut rand::rng(),
+                        )
+                        .public_key(),
                     },
                 ],
             };
@@ -694,17 +724,15 @@ mod tests {
             };
         }
 
-        let auditor = Auditor::new(audit_secret);
-        let tag = Bytes32::from(state_tag::<ReferencePolicy>(
-            Fr::try_from(policy_source_hash).unwrap(),
-        ));
+        let auditor = Auditor::new(audit_secret, PROFILE);
+        let tag = state_tag::<ReferencePolicy>(SCHEME, policy_source_hash).unwrap();
 
         let mut anchors = BTreeSet::new();
         for element in &elements {
             if let Ok((plaintext, version)) = auditor.decrypt_committee_element(element)
                 && version == committee_version
             {
-                anchors.insert(plaintext.recompute_commitment(tag).unwrap());
+                anchors.insert(plaintext.recompute_commitment(SCHEME, tag).unwrap());
             }
         }
 
@@ -780,10 +808,12 @@ mod tests {
             })
             .expect("seq 1's committee element exists");
 
-        let original_commitment = plaintext.recompute_commitment(chain.tag).unwrap();
+        let original_commitment =
+            plaintext.recompute_commitment(SCHEME, chain.tag).unwrap();
         let mut tampered = plaintext;
         tampered.flags = tampered.flags.union(Flags::FLAG_AGGREGATE);
-        let tampered_commitment = tampered.recompute_commitment(chain.tag).unwrap();
+        let tampered_commitment =
+            tampered.recompute_commitment(SCHEME, chain.tag).unwrap();
 
         // The tampered note is the one this test says the pool accepted: only its
         // stated flags are dishonest, not its anchoring.

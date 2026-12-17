@@ -23,8 +23,12 @@ async fn deposit_mints_the_seq_zero_compliance_note() {
 
     // The transaction sits at seq 0, so the velocity nullifier derived at seq 0 is
     // consumed, which is what keeps seq 0 single-use.
-    let vn =
-        VelocityNullifier::derive(&ALICE.spending_key(), Epoch(base_epoch()), Seq(0));
+    let vn = VelocityNullifier::derive(
+        SCHEME,
+        &ALICE.spending_key(),
+        Epoch(base_epoch()),
+        Seq(0),
+    );
     assert!(nullifier_spent(&stage.harness, &stage.deployment, vn.0).await);
 
     // Two leaves: the value note, then the compliance note.

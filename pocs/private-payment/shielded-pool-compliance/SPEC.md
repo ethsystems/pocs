@@ -396,6 +396,8 @@ Any narrowing from a note `amount` to a `TxFacts` value field MUST be an asserti
 uint256 public immutable EPOCH_SECONDS;              // reverts on 0, and on any value above block.timestamp
 address public immutable token;                      // one token per deployment, reverts on 0
 IAttestationRegistry public immutable attestationRegistry;
+ProofSystem public constant PROOF_SYSTEM;            // UltraHonkV1 = 0x01
+DeploymentProfile public constant DEPLOYMENT_PROFILE; // UltraHonkPoseidonV1 = 0x01
 function currentEpoch() public view returns (uint256) { return block.timestamp / EPOCH_SECONDS; }
 
 address public activeVerifier;                       // gated circuits
@@ -454,6 +456,8 @@ The parent's `Deposit`, `Transfer`, and `Withdraw` events MUST each carry `compl
 **Encrypted payload framing.** The parent's `transfer` carries an `encryptedNotes` field and its `withdraw` carries none, so `withdraw` MUST gain both a calldata parameter and an event field. The payload is a length-prefixed list whose elements each carry a one-byte discriminator: `0x01` value note, `0x02` compliance note to the owner's compliance-viewing key, `0x03` compliance note to the epoch group key. A gated operation emits one value-note element per output plus the two compliance-note elements: one on deposit, two on transfer, none on gated withdraw. The `0x03` element MUST carry the `committeeVersion` it was encrypted under, so a reader can tell a stale-committee ciphertext from a current one.
 
 **Reentrancy.** All four entry points and `claimBlocked` MUST be `nonReentrant`, and every commitment insertion and the event announcing it MUST complete before any external call in the same operation. The parent inserts, then calls the token, then emits. Under a token with a transfer hook that order lets a reentrant call interleave its leaves ahead of the outer call's event, so log-order replay diverges from the tree permanently, and the divergence is unrecoverable because LeanIMT is positional.
+
+**Profile codes.** Each versioned enum the contracts expose is one byte. Code `0x00` MUST mean invalid and MUST NOT name a deployment. A new variant MUST take the next unused code, and a code MUST NOT be reassigned. A client SHOULD read `DEPLOYMENT_PROFILE` from the pool and MUST refuse a code it does not know.
 
 **Single token.** The token is immutable, and every operation that carries a `token` public input MUST check it against that immutable. The parent's `supportedTokens` mapping and its two setters are removed, because `withdrawBlocked` gates on the token and one untimelocked removal would close the exit of last resort along with every other path. Dropping the mapping without restoring the equality check would let a depositor mint a note committing to an arbitrary token.
 

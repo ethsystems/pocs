@@ -97,7 +97,7 @@ async fn a_lapsed_attestation_closes_every_gated_path_and_leaves_the_blocked_exi
 
     let nullifier = deposit
         .note
-        .nullifier(&alice.spending_key)
+        .nullifier(SCHEME, &alice.spending_key)
         .expect("nullifier");
     assert_eq!(
         blocked_balance(&stage.harness, &stage.deployment, nullifier).await,

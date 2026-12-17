@@ -3873,9 +3873,9 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "sealring"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad21f35666bbe96937e6597bfa11d93cf42b34ee5f2589f945e2083040ab2a69"
+checksum = "cb2958819adea637d3e057519392aa2f8016b5431641f0f28335ee6770047590"
 dependencies = [
  "ark-ec 0.6.0",
  "ark-ff 0.6.0",

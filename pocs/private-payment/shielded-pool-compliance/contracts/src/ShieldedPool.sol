@@ -10,12 +10,15 @@ import {IUltraVerifier} from "./interfaces/IUltraVerifier.sol";
 import {IAttestationRegistry} from "./interfaces/IAttestationRegistry.sol";
 import {
     PublicInputs,
+    PublicInputEncoding,
     DepositPublicInputs,
     TransferPublicInputs,
     WithdrawPublicInputs,
     UngatedWithdrawPublicInputs
 } from "./PublicInputs.sol";
-import {LeanIMT, LeanIMTData} from "@zk-kit/packages/lean-imt/contracts/LeanIMT.sol";
+import {LeanIMT, LeanIMTData} from "./LeanIMT.sol";
+import {HashScheme, SchemeHash} from "./HashScheme.sol";
+import {ProofSystem, DeploymentProfile} from "./DeploymentProfile.sol";
 
 /// @title ShieldedPool
 /// @notice Privacy-preserving payment pool with continuous compliance coverage.
@@ -43,6 +46,16 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
     ///      transfer). Roots are now recorded once per operation, so 300 slots
     ///      hold 300 operations; kept for the deeper window.
     uint256 public constant MAX_HISTORICAL_ROOTS = 300;
+
+    /// @dev Must match the Rust `Profile` the clients run: the commitment tree,
+    ///      the payload binding and the public inputs follow these.
+    HashScheme internal constant HASH_SCHEME = HashScheme.PoseidonBn254V1;
+    PublicInputEncoding internal constant PUBLIC_INPUT_ENCODING = PublicInputEncoding.Bn254FieldV1;
+
+    /// @notice The deployment's proof system and profile codes, public so a client reads
+    ///         the profile from the pool rather than assuming it.
+    ProofSystem public constant PROOF_SYSTEM = ProofSystem.UltraHonkV1;
+    DeploymentProfile public constant DEPLOYMENT_PROFILE = DeploymentProfile.UltraHonkPoseidonV1;
 
     uint8 public constant OP_DEPOSIT = 0;
     uint8 public constant OP_WITHDRAW = 1;
@@ -257,7 +270,7 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         inputs[DepositPublicInputs.ATTESTER_REVOCATION_ROOT] = p.attesterRevocationRoot;
         inputs[DepositPublicInputs.MIN_ACCEPTED_GENERATION] = bytes32(p.minAcceptedGeneration);
         inputs[DepositPublicInputs.PAYLOAD_COMMITMENT] = p.payloadCommitment;
-        PublicInputs.requireCanonical(inputs);
+        PublicInputs.requireCanonical(PUBLIC_INPUT_ENCODING, inputs);
 
         _maybePromotePolicy();
 
@@ -269,7 +282,7 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         if (nullifiers[p.velocityNullifier]) revert NullifierSpent();
         if (!isKnownRoot(p.commitmentRoot)) revert UnknownRoot();
         _checkRegistry(p.attestationRoot, p.attesterRevocationRoot, p.minAcceptedGeneration);
-        if (uint256(p.payloadCommitment) != uint256(keccak256(p.encryptedNotes)) % PublicInputs.BN254_MODULUS) {
+        if (p.payloadCommitment != SchemeHash.payloadCommitment(HASH_SCHEME, p.encryptedNotes)) {
             revert PayloadMismatch();
         }
 
@@ -277,8 +290,8 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
 
         nullifiers[p.velocityNullifier] = true;
 
-        _tree.insert(uint256(p.commitment));
-        _tree.insert(uint256(p.complianceCommitmentOut));
+        _tree.insert(HASH_SCHEME, uint256(p.commitment));
+        _tree.insert(HASH_SCHEME, uint256(p.complianceCommitmentOut));
         _recordRoot();
 
         emit Deposit(p.commitment, p.amount, p.velocityNullifier, p.complianceCommitmentOut, p.encryptedNotes);
@@ -326,7 +339,7 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         inputs[TransferPublicInputs.ATTESTER_REVOCATION_ROOT] = p.attesterRevocationRoot;
         inputs[TransferPublicInputs.MIN_ACCEPTED_GENERATION] = bytes32(p.minAcceptedGeneration);
         inputs[TransferPublicInputs.PAYLOAD_COMMITMENT] = p.payloadCommitment;
-        PublicInputs.requireCanonical(inputs);
+        PublicInputs.requireCanonical(PUBLIC_INPUT_ENCODING, inputs);
 
         _maybePromotePolicy();
 
@@ -342,7 +355,7 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         }
         if (!isKnownRoot(p.commitmentRoot)) revert UnknownRoot();
         _checkRegistry(p.attestationRoot, p.attesterRevocationRoot, p.minAcceptedGeneration);
-        if (uint256(p.payloadCommitment) != uint256(keccak256(p.encryptedNotes)) % PublicInputs.BN254_MODULUS) {
+        if (p.payloadCommitment != SchemeHash.payloadCommitment(HASH_SCHEME, p.encryptedNotes)) {
             revert PayloadMismatch();
         }
 
@@ -352,9 +365,9 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         nullifiers[p.nullifier1] = true;
         nullifiers[p.velocityNullifier] = true;
 
-        _tree.insert(uint256(p.commitmentOut0));
-        _tree.insert(uint256(p.commitmentOut1));
-        _tree.insert(uint256(p.complianceCommitmentOut));
+        _tree.insert(HASH_SCHEME, uint256(p.commitmentOut0));
+        _tree.insert(HASH_SCHEME, uint256(p.commitmentOut1));
+        _tree.insert(HASH_SCHEME, uint256(p.complianceCommitmentOut));
         _recordRoot();
 
         emit Transfer(
@@ -405,7 +418,7 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         inputs[WithdrawPublicInputs.ATTESTER_REVOCATION_ROOT] = p.attesterRevocationRoot;
         inputs[WithdrawPublicInputs.MIN_ACCEPTED_GENERATION] = bytes32(p.minAcceptedGeneration);
         inputs[WithdrawPublicInputs.PAYLOAD_COMMITMENT] = p.payloadCommitment;
-        PublicInputs.requireCanonical(inputs);
+        PublicInputs.requireCanonical(PUBLIC_INPUT_ENCODING, inputs);
 
         _maybePromotePolicy();
 
@@ -420,7 +433,7 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         if (!isKnownRoot(p.commitmentRoot)) revert UnknownRoot();
         _checkRegistry(p.attestationRoot, p.attesterRevocationRoot, p.minAcceptedGeneration);
         if (blockedDestination[p.recipient]) revert BlockedDestination();
-        if (uint256(p.payloadCommitment) != uint256(keccak256(p.encryptedNotes)) % PublicInputs.BN254_MODULUS) {
+        if (p.payloadCommitment != SchemeHash.payloadCommitment(HASH_SCHEME, p.encryptedNotes)) {
             revert PayloadMismatch();
         }
 
@@ -429,7 +442,7 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         nullifiers[p.nullifier] = true;
         nullifiers[p.velocityNullifier] = true;
 
-        _tree.insert(uint256(p.complianceCommitmentOut));
+        _tree.insert(HASH_SCHEME, uint256(p.complianceCommitmentOut));
         _recordRoot();
 
         emit Withdraw(
@@ -463,7 +476,7 @@ contract ShieldedPool is AccessControl, ReentrancyGuard {
         inputs[UngatedWithdrawPublicInputs.AMOUNT] = bytes32(p.amount);
         inputs[UngatedWithdrawPublicInputs.RECIPIENT] = bytes32(uint256(uint160(p.recipient)));
         inputs[UngatedWithdrawPublicInputs.COMMITMENT_ROOT] = p.commitmentRoot;
-        PublicInputs.requireCanonical(inputs);
+        PublicInputs.requireCanonical(PUBLIC_INPUT_ENCODING, inputs);
 
         _maybePromotePolicy();
 
