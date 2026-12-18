@@ -54,9 +54,9 @@ abstract contract RealVerifierTest is Test, BiniusDeployer {
     }
 
     function testCommittedProofVerifiesAsThePoolCallsIt() public {
-        uint256 gas = gasleft();
-        bool ok = _verify(_proof(), inputs);
-        gas -= gasleft();
+        bytes memory proof = _proof();
+        bool ok = _verify(proof, inputs);
+        uint256 gas = vm.lastCallGas().gasTotalUsed;
         assertTrue(ok, "the committed proof must verify");
         emit log_named_uint(string.concat(_stem(), ": pool's verify call gas"), gas);
     }

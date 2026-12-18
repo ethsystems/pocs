@@ -104,7 +104,7 @@ cd shielded-pool-compliance && cargo test --release --tests --features trace
 
 Gas varies between runs because each proof's queried positions are random. `setPolicy` costs 84,324 in every run.
 
-**Verifier gas per circuit build**: execution gas of the pool's verifier call with the committed proof, without intrinsic and calldata cost. "Proof field" is the bytes the pool receives (v1 / v2).
+**Verifier gas per circuit build**: gas used inside the pool's verifier call frame with the committed proof, excluding intrinsic and calldata cost. "Proof field" is the bytes the pool receives (v1 / v2).
 
 ```
 cd shielded-pool-pq && cargo test --release --test verifier_artifacts -- --ignored write_artifacts && forge test --match-path contracts/test/RealVerifier.t.sol -vv
@@ -112,10 +112,10 @@ cd shielded-pool-pq && cargo test --release --test verifier_artifacts -- --ignor
 
 | Build | Proof field (B) | Policy v1 | Policy v2 |
 |---|---|---|---|
-| Gated deposit | 95,167 / 95,037 | 4,769,065 | 4,764,967 |
-| Gated transfer | 95,901 / 95,901 | 4,837,781 | 4,838,767 |
-| Gated withdraw | 95,621 / 94,711 | 4,787,309 | 4,763,478 |
-| Ungated withdraw | 95,047 | 4,658,520 | (one build) |
+| Gated deposit | 95,167 / 95,037 | 3,732,414 | 3,730,790 |
+| Gated transfer | 95,901 / 95,901 | 3,784,383 | 3,785,369 |
+| Gated withdraw | 95,621 / 94,711 | 3,739,021 | 3,732,963 |
+| Ungated withdraw | 95,047 | 3,643,014 | (one build) |
 
 **Contract sizes** (runtime bytes, EIP-170 limit 24,576): `VerifierFE` 4,396 to 4,399, `Verifier` 21,980 to 22,077 (tightest margin 2,499), `GMTables_0` and `GMTables_1` 16,385 each, `SetupCap` 13,313, adapter 1,248.
 
@@ -207,6 +207,6 @@ The plasma PoC (intmax) splits the work. Users only touch L1 for deposits and wi
 
 On proof generation, the shielded pool PoC uses UltraHonk via Noir/Barretenberg (sub-second, client-side, KZG over a universal setup rather than a circuit-specific one), while the plasma PoC (intmax) uses Plonky2 (multi-second, server-side, no trusted setup). The plasma timings also include network round-trips and sequential multi-proof steps (e.g., separate sender and receiver balance proofs for a transfer), so they're not directly comparable to the shielded pool's single local proof.
 
-The shielded pool PQ PoC runs the compliance pool with hash-based Binius64 proofs and X-Wing note encryption. Each pool call costs 5.3M to 5.8M gas, about 4 to 6 times the UltraHonk compliance pool, almost all of it in the verifier. On 4 threads a proof takes 7 to 48 minutes, mostly the 34-bit query grind, against 0.5 to 2 seconds for UltraHonk on the same machine. The proof field takes about 95 KB of geth's 128 KiB transaction size limit.
+The shielded pool PQ PoC runs the compliance pool with hash-based Binius64 proofs and X-Wing note encryption. Each pool call costs 5.3M to 5.8M gas, about 4 to 6 times the UltraHonk compliance pool, about two thirds of it in the verifier. On 4 threads a proof takes 7 to 48 minutes, mostly the 34-bit query grind, against 0.5 to 2 seconds for UltraHonk on the same machine. The proof field takes about 95 KB of geth's 128 KiB transaction size limit.
 
 Put simply: the shielded pool PoC trades higher per-user cost for fewer trust assumptions, while the plasma PoC (intmax) trades operator infrastructure for lower per-user cost at scale.
