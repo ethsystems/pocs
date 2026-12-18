@@ -104,6 +104,8 @@ cd shielded-pool-compliance && cargo test --release --tests --features trace
 
 Gas varies between runs because each proof's queried positions are random. `setPolicy` costs 84,324 in every run.
 
+A transfer (policy v1) call carries 101,860 bytes of calldata: the 95,901-byte proof field, padded to 95,904, and 5,956 bytes for the rest of the call. The 5,956 bytes are the `transfer` call of `a_compliance_upgrade_verifies_on_chain` with `VCCM_USE_MOCK_PROOFS=1`, less its 32-byte mock proof field.
+
 **Verifier gas per circuit build**: gas used inside the pool's verifier call frame with the committed proof, excluding intrinsic and calldata cost. "Proof field" is the bytes the pool receives (v1 / v2).
 
 ```
