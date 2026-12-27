@@ -176,7 +176,7 @@ On-chain state:
 - `nextLeafIndex`: current leaf count
 
 Traders maintain local copies, compute Merkle paths locally. Issuer may provide pre-computed paths.
-For a production use an incremental merkle tree should be prefered for scalability, as we're re-computing the root in the smart contract, reaching a certain level will break the gas limit.
+For a production use an incremental merkle tree should be preferred for scalability, as we're re-computing the root in the smart contract, reaching a certain level will break the gas limit.
 
 ## Nullifiers: Replay Protection
 
