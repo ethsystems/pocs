@@ -2,7 +2,7 @@
 
 Comparison of three implementation approaches.
 
-> Note: this are not precise benchmarks and should not be seen as a point of reference. These are estimates gathered from documentation and code available, that we could have run.
+> Note: these are not precise benchmarks and should not be seen as a point of reference. These are estimates gathered from documentation and code available, that we could have run.
 
 ## Gas Costs
 
